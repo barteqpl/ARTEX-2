@@ -24,7 +24,7 @@ func TestTaskLessonsExtractionAndIdempotency(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { m.Close() })
 	if _, err := m.pg.Exec(`DELETE FROM rsi_lessons`); err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestTerminalStatusExtractsLessons(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { m.Close() })
 	if _, err := m.pg.Exec(`DELETE FROM rsi_lessons`); err != nil {
 		t.Fatal(err)
 	}

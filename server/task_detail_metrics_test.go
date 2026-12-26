@@ -13,7 +13,7 @@ func TestTaskDetailReturnsListMetrics(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { m.Close() })
 	task, err := m.CreateTask("detail metrics", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
