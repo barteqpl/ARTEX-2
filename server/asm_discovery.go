@@ -549,79 +549,107 @@ func (s *Server) asmDeferWork(ctx context.Context, ses *asmSession, items []asm.
 	}
 	done := asmPlanDeferred(man)
 	delta := asmCounters{}
-	seq := newASMWriteSeq(ctx)
-	if !s.asmUnlessSettled(ses.run.ID, func() {
-		for _, it := range items {
-			targets := asmDeferTargets(s, ses, it)
-			if len(targets) > 0 && done[targets[0][0]+" "+targets[0][1]] {
-				continue // already deferred by an earlier pass of this run (before a restart): recorded once (#484)
-			}
-			if len(targets) == 0 {
-				delta[asmCtrPlanDeferred]++ // nothing to record (a seed the queue cut, #484): counted as before
-				continue
-			}
-			if s.asmRecordDeferral(seq, ses.run.ID, targets, delta) {
-				delta[asmCtrPlanDeferred]++
-			}
+	seq := s.newASMWriteSeq(ctx, ses.run.ID) // one step, one ledger lock and one bound per item (#721)
+	for _, it := range items {
+		targets := asmDeferTargets(s, ses, it)
+		if len(targets) > 0 && done[targets[0][0]+" "+targets[0][1]] {
+			continue // already deferred by an earlier pass of this run (before a restart): recorded once (#484)
 		}
-	}) {
-		return nil
+		if len(targets) == 0 {
+			delta[asmCtrPlanDeferred]++ // nothing to record (a seed the queue cut, #484): counted as before
+			continue
+		}
+		if s.asmRecordDeferral(seq, ses.run.ID, targets, delta) {
+			delta[asmCtrPlanDeferred]++
+		}
 	}
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
 	defer cancel()
 	return s.asmAddCounters(wctx, ses.run.ID, delta)
 }
 
-// asmWriteSeq bounds each write of a sequence of bookkeeping writes (the deferral records of asmDeferWork and
-// asmScansTruncated) by asmWorkWrite on its own, on a context detached from the run's, as asmWorkWrite bounds every
-// bookkeeping write. One bound shared by the whole sequence (hundreds of writes for a large baseline) lost the
-// records after it ran out when the database was merely slow, and the run its coverage (#721). A write that used up its
-// whole bound means the database is not answering: the writes after it fail at once (logged, the coverage marked lost,
-// as a failed write is), so a sequence still holds the run's ledger (asmUnlessSettled) about as long as one bound and
-// not one bound per write.
+// asmWriteSeq runs a sequence of bookkeeping writes of one run (the deferral records of asmDeferWork and
+// asmScansTruncated, the closing of asmCloseWork, the attempts of asmRecordSteps) one step at a time (#721). Each step is
+// one asmUnlessSettled call, so the run's ledger lock, which asmSettleCalls (the run's end) and asmLog need, is held for
+// one step and not for the whole sequence; and each step has its own asmWorkWrite bound, shared only by the few writes of
+// that step, on a context detached from the run's (a cut is still recorded), as asmWorkWrite bounds every bookkeeping
+// write. One bound shared by the whole sequence lost the writes after it ran out when the database was merely slow. The
+// ledger lock is so held at most one asmWorkWrite at a time.
+//
+// A step whose write failed after its bound expired means the database is not answering: the steps after it get a
+// context that is already done, so they fail at once (each failed attempt logged, counted and the coverage marked lost)
+// instead of holding the sequence one bound per step. A write that succeeded is never taken for a stuck one, however
+// close to its bound it finished.
 type asmWriteSeq struct {
+	s     *Server
+	runID int64
 	base  context.Context
 	stuck bool
+	late  bool // a step found the run's calls settled: every later step is late too (a run's end is final)
 }
 
-func newASMWriteSeq(ctx context.Context) *asmWriteSeq {
-	return &asmWriteSeq{base: context.WithoutCancel(ctx)}
+func (s *Server) newASMWriteSeq(ctx context.Context, runID int64) *asmWriteSeq {
+	return &asmWriteSeq{s: s, runID: runID, base: context.WithoutCancel(ctx)}
 }
 
-// write runs one write of the sequence with its own bound.
-func (q *asmWriteSeq) write(f func(context.Context)) {
-	if q.stuck {
-		dead, stop := context.WithCancelCause(q.base)
-		stop(errASMWriteSeqStuck)
-		f(dead)
-		return
+// step runs f under the run's ledger lock with the step's bound and reports whether it ran: false when the run's calls
+// are settled (the step is late; the caller accounts for what it did not write, never dropping it silently). f returns
+// the error of its last failed write, nil when its writes succeeded.
+func (q *asmWriteSeq) step(f func(context.Context) error) bool {
+	if q.late {
+		return false
 	}
-	c, cancel := context.WithTimeout(q.base, asmWorkWrite)
+	var (
+		c      context.Context
+		cancel context.CancelFunc
+	)
+	if q.stuck {
+		var stop context.CancelCauseFunc
+		c, stop = context.WithCancelCause(q.base)
+		stop(errASMWriteSeqStuck)
+		cancel = func() {}
+	} else {
+		c, cancel = context.WithTimeout(q.base, asmWorkWrite)
+	}
 	defer cancel()
-	f(c)
-	if errors.Is(c.Err(), context.DeadlineExceeded) {
+	var err error
+	if !q.s.asmUnlessSettled(q.runID, func() { err = f(c) }) {
+		q.late = true
+		return false
+	}
+	if err != nil && !q.stuck && (errors.Is(err, context.DeadlineExceeded) || errors.Is(c.Err(), context.DeadlineExceeded)) {
 		q.stuck = true
 	}
+	return true
 }
 
-// errASMWriteSeqStuck is the cause of the writes of a sequence after one that used up its bound (asmWriteSeq).
+// errASMWriteSeqStuck is the cause of the steps of a sequence after one whose write the database did not answer within
+// its bound (asmWriteSeq).
 var errASMWriteSeqStuck = errors.New("asm: an earlier write of the sequence timed out; not attempted")
 
 // asmRecordDeferral writes a budget_exhausted PLAN_BUDGET attempt for each (check, target) of one deferred item, adds
 // the failed writes to delta and reports whether any attempt was new. The item is counted in plan_budget_deferred only
 // then, so it is counted exactly once whichever path records it first (asmDeferWork, asmScansTruncated, a pass after a
 // restart): the coverage merge is serialized per run, and a later identical attempt is a replay (#503).
+//
+// The attempts of the item are one step of seq (asmWriteSeq): written under the run's ledger lock, or, once the run's
+// calls are settled, counted as failed writes with the coverage marked lost (asmCoverageLate), never dropped silently.
 func (s *Server) asmRecordDeferral(seq *asmWriteSeq, runID int64, targets [][2]string, delta asmCounters) bool {
-	anyNew := false
+	entries := make([]asm.CoverageEntry, 0, len(targets))
 	for _, ct := range targets {
-		seq.write(func(wctx context.Context) {
-			isNew, failed := s.asmRecordCoverageNew(wctx, runID, asmWorkTool,
-				asm.CoverageEntry{Check: ct[0], Target: ct[1], Outcome: asm.CoverageBudgetExhausted, Detail: asmFPDetailPlanBudget})
-			for k, v := range failed {
-				delta[k] += v
-			}
-			anyNew = anyNew || isNew
-		})
+		entries = append(entries, asm.CoverageEntry{Check: ct[0], Target: ct[1], Outcome: asm.CoverageBudgetExhausted, Detail: asmFPDetailPlanBudget})
+	}
+	anyNew := false
+	if !seq.step(func(wctx context.Context) error {
+		isNew, failed, err := s.asmRecordCoverageErr(wctx, runID, asmWorkTool, entries...)
+		for k, v := range failed {
+			delta[k] += v
+		}
+		anyNew = isNew
+		return err
+	}) {
+		s.asmCoverageLate(runID, asmWorkTool, delta, entries...)
+		return false
 	}
 	return anyNew
 }
@@ -931,9 +959,9 @@ func (s *Server) asmCloseAll(ctx context.Context, ses *asmSession, rev asm.WorkR
 // item whose attempt the tool budget refused (budget_exhausted): with reason asmReasonBudget it is skipped too, so that
 // no item is left planned (#484); its coverage already holds that budget_exhausted attempt.
 func (s *Server) asmCloseWork(ctx context.Context, ses *asmSession, rev asm.WorkRevision, reason string) error {
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
-	defer cancel()
-	items, _, err := s.m.pg.ASMRunWork(wctx, ses.run.ID)
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
+	items, _, err := s.m.pg.ASMRunWork(rctx, ses.run.ID)
+	cancel()
 	if err != nil {
 		return fmt.Errorf("read work: %w", err)
 	}
@@ -941,28 +969,34 @@ func (s *Server) asmCloseWork(ctx context.Context, ses *asmSession, rev asm.Work
 	if reason == asmReasonBudget {
 		outcome = asm.CoverageBudgetExhausted // the budget, not the window, kept it from running (#493)
 	}
-	var failed asmCounters
+	failed := asmCounters{}
+	seq := s.newASMWriteSeq(ctx, ses.run.ID) // one step, one ledger lock and one bound per item (#721)
 	for _, w := range items {
 		refused := w.Attempts > 0 && reason == asmReasonBudget && w.Outcome == asm.CoverageBudgetExhausted
 		if w.State != asm.WorkPlanned || w.Attempts > 0 && !refused || w.Revision != rev {
 			continue
 		}
+		var entries []asm.CoverageEntry
+		for _, ct := range s.asmWorkTargets(ses, w) {
+			if refused {
+				break // its coverage already holds the budget_exhausted attempt
+			}
+			entries = append(entries, asm.CoverageEntry{Check: ct[0], Target: ct[1], Outcome: outcome, Detail: reason})
+		}
 		var err error
-		if !s.asmUnlessSettled(ses.run.ID, func() {
+		if !seq.step(func(sctx context.Context) error {
 			// One step under the ledger's lock (asm_pipeline.go): the item and its not_run attempts, or nothing once
 			// the run is being finalized.
-			if _, err = s.m.pg.SkipASMWork(wctx, ses.run.ID, w.ID, asm.CoverageNotRun, reason); err != nil {
-				return
+			if _, err = s.m.pg.SkipASMWork(sctx, ses.run.ID, w.ID, asm.CoverageNotRun, reason); err != nil {
+				return err
 			}
-			for _, ct := range s.asmWorkTargets(ses, w) {
-				if refused {
-					break // its coverage already holds the budget_exhausted attempt
-				}
-				failed = asmAddDelta(failed, s.asmRecordCoverage(wctx, ses.run.ID, asmWorkTool,
-					asm.CoverageEntry{Check: ct[0], Target: ct[1], Outcome: outcome, Detail: reason}))
-			}
+			_, d, werr := s.asmRecordCoverageErr(sctx, ses.run.ID, asmWorkTool, entries...)
+			failed = asmAddDelta(failed, d)
+			return werr
 		}) {
-			return nil
+			// The run is being finalized: the item stays as it is, and its attempts are accounted for as not stored.
+			s.asmCoverageLate(ses.run.ID, asmWorkTool, failed, entries...)
+			continue
 		}
 		if err != nil {
 			return fmt.Errorf("close work: %w", err)
@@ -971,7 +1005,9 @@ func (s *Server) asmCloseWork(ctx context.Context, ses *asmSession, rev asm.Work
 	if len(failed) == 0 {
 		return nil
 	}
-	return s.asmAddCounters(wctx, ses.run.ID, failed)
+	cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
+	defer ccancel()
+	return s.asmAddCounters(cctx, ses.run.ID, failed)
 }
 
 // asmAddCounters adds delta to the counters of a running run (a no-op once it has ended).

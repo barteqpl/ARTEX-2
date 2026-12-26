@@ -119,3 +119,197 @@ func TestASMDeferWorkStuckWriteFailsTheRestAtOnce(t *testing.T) {
 		t.Errorf("plan_budget_deferred %d: no deferral was recorded", c[asmCtrPlanDeferred])
 	}
 }
+
+// asmSlowCoverage makes every coverage write of f wait per before it is stored (a database that is slow but answers),
+// honouring the write's context as the database does. It counts the writes that reached the database in stored.
+func asmSlowCoverage(t *testing.T, f *asmFixture, per time.Duration, stored *atomic.Int64) {
+	t.Helper()
+	pg := f.s.m.pg
+	f.s.asmRT().recordCov = func(ctx context.Context, runID int64, e asm.CoverageEntry) error {
+		select {
+		case <-time.After(per):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if _, err := pg.RecordASMCoverageNew(ctx, runID, e); err != nil {
+			return err
+		}
+		stored.Add(1)
+		return nil
+	}
+	t.Cleanup(func() { f.s.asmRT().recordCov = nil })
+}
+
+// asmLedgerProbe takes the run's ledger lock over and over, as asmSettleCalls (the run's end) and asmLog do, until stop
+// is closed, and returns the longest it had to wait for it.
+func asmLedgerProbe(led *asmLedger, stop <-chan struct{}) <-chan time.Duration {
+	out := make(chan time.Duration, 1)
+	go func() {
+		var longest time.Duration
+		for {
+			select {
+			case <-stop:
+				out <- longest
+				return
+			default:
+			}
+			began := time.Now()
+			led.mu.Lock()
+			longest = max(longest, time.Since(began))
+			led.mu.Unlock()
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	return out
+}
+
+// With the run's ledger open (a run this process drives), a batch of deferrals on a database that is slow but answers
+// holds the ledger lock one item at a time: the run's end (asmSettleCalls) and asmLog wait at most about one write for
+// it, not the whole batch, and every item is still recorded. Before the review of #723 the whole batch was one
+// asmUnlessSettled call, and the lock was held for the whole batch (here about 16 s).
+func TestASMDeferWorkHoldsTheLedgerOneItemAtATime(t *testing.T) {
+	f := discFixture(t, "")
+	run, ses := discSession(t, f)
+	led := f.s.asmRT().openLedger(run.ID)
+	const n, per = 40, 400 * time.Millisecond // the batch takes about 16 s, longer than asmWorkWrite
+	var stored atomic.Int64
+	asmSlowCoverage(t, f, per, &stored)
+
+	stop := make(chan struct{})
+	longest := asmLedgerProbe(led, stop)
+	err := f.s.asmDeferWork(context.Background(), ses, asmDeferStallItems(n))
+	close(stop)
+	wait := <-longest
+	f.s.asmRT().recordCov = nil
+	t.Logf("longest wait for the ledger lock during a %d-item batch at %v per write: %v (asmWorkWrite %v)", n, per, wait, asmWorkWrite)
+	if err != nil {
+		t.Fatalf("asmDeferWork: %v", err)
+	}
+	if wait > asmWorkWrite/2 {
+		t.Errorf("the ledger lock was held %v at once, want about one write (%v), far less than the batch", wait, per)
+	}
+	c := f.counters(run)
+	if stored.Load() != n || c[asmCtrPlanDeferred] != n || c[asmCoverageWriteFailures] != 0 || f.s.asmRT().coverageLost(run.ID) {
+		t.Fatalf("stored %d, counters %v, coverage lost %v: want all %d recorded", stored.Load(), c, f.s.asmRT().coverageLost(run.ID), n)
+	}
+}
+
+// A batch the run's end overtakes (its ledger is closed part way, as asmSettleCalls does) writes nothing more, and every
+// item it did not write is counted as a failed coverage write with the run's coverage marked lost: an item is either
+// stored or accounted for, never dropped silently.
+func TestASMDeferWorkLateItemsAreCountedNotDropped(t *testing.T) {
+	f := discFixture(t, "")
+	run, ses := discSession(t, f)
+	led := f.s.asmRT().openLedger(run.ID)
+	const n, closeAfter = 30, 10
+	var stored atomic.Int64
+	asmSlowCoverage(t, f, 100*time.Millisecond, &stored)
+	go func() {
+		for stored.Load() < closeAfter {
+			time.Sleep(10 * time.Millisecond)
+		}
+		led.mu.Lock()
+		led.closed = true // the calls are settled: every later write is late
+		led.mu.Unlock()
+	}()
+	if err := f.s.asmDeferWork(context.Background(), ses, asmDeferStallItems(n)); err != nil {
+		t.Fatalf("asmDeferWork: %v", err)
+	}
+	f.s.asmRT().recordCov = nil
+	c := f.counters(run)
+	got := stored.Load()
+	if got < closeAfter || got >= n {
+		t.Fatalf("stored %d, want the run's end to overtake the batch part way (at least %d, fewer than %d)", got, closeAfter, n)
+	}
+	if got+c[asmCoverageWriteFailures] != n || !f.s.asmRT().coverageLost(run.ID) {
+		t.Fatalf("stored %d + failed %d != %d (counters %v), coverage lost %v: a late item was dropped silently",
+			got, c[asmCoverageWriteFailures], n, c, f.s.asmRT().coverageLost(run.ID))
+	}
+	if int64(asmDeferPlanBudget(t, f, run.ID)) != got || c[asmCtrPlanDeferred] != got {
+		t.Errorf("coverage holds %d deferrals and plan_budget_deferred %d, want the %d stored", asmDeferPlanBudget(t, f, run.ID), c[asmCtrPlanDeferred], got)
+	}
+}
+
+// asmCloseWork on a database that is slow but answers closes every planned item with its not_run attempt, however long
+// the whole batch takes: before #723's review its writes shared one asmWorkWrite bound and the tail failed with
+// "close work: … context deadline exceeded".
+func TestASMCloseWorkSlowDatabaseClosesEveryItem(t *testing.T) {
+	f := discFixture(t, "")
+	run, ses := discSession(t, f)
+	rev, err := asmDiscoveryRevision(ses)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 40
+	if _, _, err := f.s.m.pg.EnqueueASMWorkCut(context.Background(), run.ID, rev, 10*n, asm.DefaultWorkAttempts, asmDeferStallItems(n)); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	var stored atomic.Int64
+	asmSlowCoverage(t, f, asmWorkWrite*13/10/n, &stored) // the batch takes about 1.3 times asmWorkWrite
+	if err := f.s.asmCloseWork(context.Background(), ses, rev, asm.ReasonWindowClosed); err != nil {
+		t.Fatalf("asmCloseWork: %v", err)
+	}
+	f.s.asmRT().recordCov = nil
+	closed := 0
+	for k, v := range f.covMap(run.ID) {
+		if len(k) > len(asm.CheckDNS) && k[:len(asm.CheckDNS)] == asm.CheckDNS && v == string(asm.CoverageNotRun)+"/"+asm.ReasonWindowClosed {
+			closed++
+		}
+	}
+	planned := 0
+	for _, w := range discWork(t, f, run.ID) {
+		if w.State == asm.WorkPlanned {
+			planned++
+		}
+	}
+	c := f.counters(run)
+	if closed != n || planned != 0 || c[asmCoverageWriteFailures] != 0 || f.s.asmRT().coverageLost(run.ID) {
+		t.Fatalf("%d not_run attempts, %d items left planned, counters %v, coverage lost %v: want all %d closed", closed, planned, c, f.s.asmRT().coverageLost(run.ID), n)
+	}
+}
+
+// asmRecordSteps on a database that is slow but answers records every attempt, however long the whole batch takes.
+func TestASMRecordStepsSlowDatabaseRecordsEveryAttempt(t *testing.T) {
+	f := discFixture(t, "")
+	run, ses := discSession(t, f)
+	const n = 40
+	var pairs [][2]string
+	for _, it := range asmDeferStallItems(n) {
+		pairs = append(pairs, [2]string{asm.CheckPortScan, it.Target})
+	}
+	var stored atomic.Int64
+	asmSlowCoverage(t, f, asmWorkWrite*13/10/n, &stored)
+	f.s.asmRecordSteps(context.Background(), ses, pairs, asm.CoverageBudgetExhausted, asmReasonBudget)
+	f.s.asmRT().recordCov = nil
+	c := f.counters(run)
+	if stored.Load() != n || c[asmCoverageWriteFailures] != 0 || f.s.asmRT().coverageLost(run.ID) {
+		t.Fatalf("stored %d, counters %v, coverage lost %v: want all %d attempts recorded", stored.Load(), c, f.s.asmRT().coverageLost(run.ID), n)
+	}
+}
+
+// A write that succeeds just before its bound runs out does not make the rest of the sequence fail (the sequence
+// decides on the write's error, not on its timer).
+func TestASMWriteSeqSuccessNearTheBoundIsNotStuck(t *testing.T) {
+	f := discFixture(t, "")
+	run, _ := discSession(t, f)
+	seq := f.s.newASMWriteSeq(context.Background(), run.ID)
+	if !seq.step(func(c context.Context) error {
+		<-c.Done() // the write "finished" as its bound ran out, and reported success
+		return nil
+	}) {
+		t.Fatal("first step refused")
+	}
+	var second error
+	if !seq.step(func(c context.Context) error { second = c.Err(); return nil }) {
+		t.Fatal("second step refused")
+	}
+	if seq.stuck || second != nil {
+		t.Fatalf("stuck %v, second step's context %v: a successful write must not poison the sequence", seq.stuck, second)
+	}
+	if !seq.step(func(c context.Context) error { <-c.Done(); return c.Err() }) {
+		t.Fatal("third step refused")
+	}
+	if !seq.stuck {
+		t.Fatal("a write that failed with its deadline must make the sequence stuck")
+	}
+}
