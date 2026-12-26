@@ -263,29 +263,34 @@ modes such as 0600 and 0700, which only root can restore unchanged.
    docker ps -q --filter label=artex.managed_by=artex-runner | xargs -r docker stop
    docker ps --filter label=artex.managed_by=artex-runner                     # must list nothing
    ```
-2. **Back up the current state first**, to another directory, and check that the new dump is readable. The next step
-   drops the database; without this backup, everything recorded since the backup you restore is lost:
+2. **Back up the current state first**, into a new directory, and check that the new backup and the files to
+   restore are readable. The next step drops the database; without this backup, everything recorded since the
+   backup you restore is lost:
    ```bash
-   scripts/backup.sh --with-data --output-dir backups/before-restore
-   gzip -t backups/before-restore/artex-db-*.sql.gz && gzip -t backups/before-restore/artex-data-*.tar.gz && echo backup ok
+   NOW=$(date -u +%Y%m%dT%H%M%SZ)
+   scripts/backup.sh --with-data --output-dir "backups/before-restore-$NOW" \
+     && gzip -t "backups/before-restore-$NOW"/artex-db-*.sql.gz \
+     && gzip -t "backups/before-restore-$NOW"/artex-data-*.tar.gz \
+     && echo backup ok
    gzip -t backups/artex-db-<timestamp>.sql.gz && gzip -t backups/artex-data-<timestamp>.tar.gz && echo restore source ok
    ```
    Go on only after both `ok` lines.
-3. Restore the database into a freshly created database with the same name. `set -o pipefail` and
-   `ON_ERROR_STOP=1` make a broken archive or a failing statement stop the restore with an error instead of leaving
-   a half-restored database:
+3. Restore the database into a freshly created database with the same name. Each command runs only if the one
+   before it succeeded; `set -o pipefail` and `ON_ERROR_STOP=1` make a broken archive or a failing statement stop
+   the restore with an error instead of leaving a half-restored database:
    ```bash
    set -a; . ./.env; set +a
    set -o pipefail
-   PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres dropdb -U "$POSTGRES_USER" "$POSTGRES_DB"
-   PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres createdb -U "$POSTGRES_USER" "$POSTGRES_DB"
-   gunzip -c backups/artex-db-<timestamp>.sql.gz | PGPASSWORD="$POSTGRES_PASSWORD" \
-     docker compose exec -T -e PGPASSWORD postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+   PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres dropdb -U "$POSTGRES_USER" "$POSTGRES_DB" \
+     && PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres createdb -U "$POSTGRES_USER" "$POSTGRES_DB" \
+     && gunzip -c backups/artex-db-<timestamp>.sql.gz | PGPASSWORD="$POSTGRES_PASSWORD" \
+          docker compose exec -T -e PGPASSWORD postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
      && echo restore ok
    ```
-   Without `restore ok`, fix the cause and repeat this step from `dropdb`. With the Signal override, a dump holds
-   grants for the role `artex_signal`; if the restore stops at `role "artex_signal" does not exist`, create the role
-   first (example-deployment/README.md, "Backup of the account").
+   Without `restore ok`, fix the cause and repeat this step. Go on with step 4 only after `restore ok`. With the
+   Signal override, a dump holds grants for the role `artex_signal`; if the restore stops at
+   `role "artex_signal" does not exist`, create the role first (example-deployment/README.md, "Backup of the
+   account").
 4. Restore `./data` into an empty directory. Move the current one aside, then extract the archive at the installation
    root. The archive holds the paths `data/...`. `-p` and `--numeric-owner` keep every mode and the numeric owners:
    ```bash
@@ -310,8 +315,8 @@ modes such as 0600 and 0700, which only root can restore unchanged.
    `grep` shows only this start. Expect `[schema] drift: none`. If the console asks for first-run setup, the
    server is connected to another database name than the one you restored into (docs/schema-upgrade.md,
    "Restores").
-7. When everything checks out, remove `data.before-restore-*` (and keep `backups/before-restore` as long as you
-   might need to go back).
+7. When everything checks out, remove `data.before-restore-*` (and keep `backups/before-restore-<time>` as long
+   as you might need to go back).
 
 ## Updating and upgrading
 

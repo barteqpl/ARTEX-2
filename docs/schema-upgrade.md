@@ -1329,43 +1329,54 @@ and manual edits of `schema_migrations` are **unsupported**: the ledger would no
 migration could run twice or be skipped.
 
 **Restore `data/` with the dump.** `scripts/backup.sh --with-data` writes the dump and `artex-data-<timestamp>.tar.gz`
-in one run. Restore both from the same run, never into a running stack, in a root shell at the installation root
-(`sudo -s`, `umask 077`): root restores the modes and numeric owners of the container-written files (root and the tool
-user, uid 30002) unchanged. The sequence:
+in one run. Restore both from the same run, never into a running stack, as root: only root restores the modes and
+numeric owners of the container-written files (root and the tool user, uid 30002) unchanged. Save the block as `artex-restore.sh` at the installation root and run it with the timestamp
+of the backup: `sudo bash artex-restore.sh 20260101T032000Z`. Do not paste it into a shell: a typo in a pasted block
+does not stop the lines after it. It runs with `set -euo pipefail`: the first command that fails ends it, so nothing
+is dropped, deleted or moved unless every check before it passed, and the services stay stopped after a failure.
 
 ```bash
+#!/bin/bash
+# artex-restore.sh <timestamp>: restore the backup <timestamp>; see the text above the block
+set -euo pipefail
+umask 077
+TS=${1:?usage: bash artex-restore.sh <timestamp> of backups/artex-db-<timestamp>.sql.gz and backups/artex-data-<timestamp>.tar.gz}
 set -a; . ./.env; set +a
-set -o pipefail
-# 1. stop the services and every task container the runner started (stopping the runner does not stop them)
+NOW=$(date -u +%Y%m%dT%H%M%SZ)
+# 1. the files to restore must be complete
+gzip -t "backups/artex-db-$TS.sql.gz"
+gzip -t "backups/artex-data-$TS.tar.gz"
+# 2. stop the services and every task container the runner started (stopping the runner does not stop them)
 docker compose stop artex artex-runner
 docker ps -q --filter label=artex.managed_by=artex-runner | xargs -r docker stop
-docker ps --filter label=artex.managed_by=artex-runner           # must list nothing
-# 2. mandatory: back up the current state, and check both backups before anything is dropped
-scripts/backup.sh --with-data --output-dir backups/before-restore
-gzip -t backups/before-restore/artex-db-*.sql.gz && gzip -t backups/before-restore/artex-data-*.tar.gz && echo backup ok
-gzip -t backups/artex-db-<timestamp>.sql.gz && gzip -t backups/artex-data-<timestamp>.tar.gz && echo restore source ok
-# 3. only after both ok lines: the database, into a freshly created database
+[ -z "$(docker ps -q --filter label=artex.managed_by=artex-runner)" ]
+# 3. back up the current state into a new directory, and check it
+scripts/backup.sh --with-data --output-dir "backups/before-restore-$NOW"
+gzip -t "backups/before-restore-$NOW"/artex-db-*.sql.gz
+gzip -t "backups/before-restore-$NOW"/artex-data-*.tar.gz
+# 4. the database, into a freshly created database
 PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres dropdb -U "$POSTGRES_USER" "$POSTGRES_DB"
 PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres createdb -U "$POSTGRES_USER" "$POSTGRES_DB"
-gunzip -c backups/artex-db-<timestamp>.sql.gz | PGPASSWORD="$POSTGRES_PASSWORD" \
-  docker compose exec -T -e PGPASSWORD postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
-  && echo restore ok
-# 4. data/, into an empty directory
-mv data data.before-restore-$(date -u +%Y%m%dT%H%M%SZ)
-tar --numeric-owner -xzpf backups/artex-data-<timestamp>.tar.gz
-# 5. recreate the containers: a new JWT signing key ends every session
+gunzip -c "backups/artex-db-$TS.sql.gz" | PGPASSWORD="$POSTGRES_PASSWORD" \
+  docker compose exec -T -e PGPASSWORD postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+# 5. data/, into an empty directory
+mv data "data.before-restore-$NOW"
+tar --numeric-owner -xzpf "backups/artex-data-$TS.tar.gz"
+# 6. recreate the containers: a new JWT signing key ends every session
 docker compose up -d --force-recreate artex artex-runner
+echo "restore complete; the state before it is in backups/before-restore-$NOW and data.before-restore-$NOW"
 ```
 
-Go on after step 3 only when it printed `restore ok`; otherwise fix the cause and repeat step 3 from `dropdb`
-(`set -o pipefail` and `ON_ERROR_STOP=1` make a broken archive or a failing statement, such as a missing
-`artex_signal` role, see "Restore." of the `5004` recipe above, stop the restore). Extracting into the existing `data/` is not a restore: files
-created after the backup stay next to the restored SQLite index and workspaces. Recreate the containers rather than
-start them: a kept container keeps its `/app/jwt.key`, and with it the restored database undoes every session
-revocation made after the dump. The archive is only consistent if `artex`, `artex-runner` and the task containers
-were stopped while `--with-data` ran, because `data/traffic/_index/index.sqlite` is a live SQLite database in WAL
-mode. The backup contains neither `./skills`, `.env` nor `jwt.key`. The same sequence, with explanations and the
-checks after the start, is in the README, "Backups".
+Without `restore complete`, read the first error, fix the cause and run the script again. If it failed after
+`dropdb`, the backup of the state before the restore is in the `before-restore` directory of the first run, not
+of the repeat. A failing statement, such as a missing `artex_signal` role (see "Restore." of the `5004` recipe
+above), stops the database restore. Extracting into the existing `data/` is not a restore: files created after the
+backup stay next to the restored SQLite index and workspaces. Recreate the containers rather than start them: a
+kept container keeps its `/app/jwt.key`, and with it the restored database undoes every session revocation made
+after the dump. The archive is only consistent if `artex`, `artex-runner` and the task containers were stopped while
+`--with-data` ran, because `data/traffic/_index/index.sqlite` is a live SQLite database in WAL mode. The backup
+contains neither `./skills`, `.env` nor `jwt.key`. The same sequence, step by step and with the checks after the
+start, is in the README, "Backups".
 
 **Check the database name after a restore.** If the DSN names a database that does not exist on the server, ARTEX
 creates it and starts as a fresh installation: an empty schema, a new ledger, the first-run setup. It does not
