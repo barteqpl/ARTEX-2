@@ -1329,28 +1329,43 @@ and manual edits of `schema_migrations` are **unsupported**: the ledger would no
 migration could run twice or be skipped.
 
 **Restore `data/` with the dump.** `scripts/backup.sh --with-data` writes the dump and `artex-data-<timestamp>.tar.gz`
-in one run. Restore both from the same run, with `artex` and `artex-runner` stopped. The database goes into a freshly
-created database. `data/` goes into an empty directory: move the current one aside, then extract the archive at the
-installation root (it holds the paths `data/...`). Do this as root, so that the modes and the numeric owners of the
-container-written files (root and the tool user, uid 30002) come back unchanged:
+in one run. Restore both from the same run, never into a running stack, in a root shell at the installation root
+(`sudo -s`, `umask 077`): root restores the modes and numeric owners of the container-written files (root and the tool
+user, uid 30002) unchanged. The sequence:
 
 ```bash
-docker compose stop artex artex-runner
 set -a; . ./.env; set +a
+set -o pipefail
+# 1. stop the services and every task container the runner started (stopping the runner does not stop them)
+docker compose stop artex artex-runner
+docker ps -q --filter label=artex.managed_by=artex-runner | xargs -r docker stop
+docker ps --filter label=artex.managed_by=artex-runner           # must list nothing
+# 2. mandatory: back up the current state, and check both backups before anything is dropped
+scripts/backup.sh --with-data --output-dir backups/before-restore
+gzip -t backups/before-restore/artex-db-*.sql.gz && gzip -t backups/before-restore/artex-data-*.tar.gz && echo backup ok
+gzip -t backups/artex-db-<timestamp>.sql.gz && gzip -t backups/artex-data-<timestamp>.tar.gz && echo restore source ok
+# 3. only after both ok lines: the database, into a freshly created database
 PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres dropdb -U "$POSTGRES_USER" "$POSTGRES_DB"
 PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres createdb -U "$POSTGRES_USER" "$POSTGRES_DB"
 gunzip -c backups/artex-db-<timestamp>.sql.gz | PGPASSWORD="$POSTGRES_PASSWORD" \
-  docker compose exec -T -e PGPASSWORD postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"
-sudo mv data data.before-restore-$(date -u +%Y%m%dT%H%M%SZ)
-sudo tar --numeric-owner -xzpf backups/artex-data-<timestamp>.tar.gz
-docker compose start artex artex-runner
+  docker compose exec -T -e PGPASSWORD postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+  && echo restore ok
+# 4. data/, into an empty directory
+mv data data.before-restore-$(date -u +%Y%m%dT%H%M%SZ)
+tar --numeric-owner -xzpf backups/artex-data-<timestamp>.tar.gz
+# 5. recreate the containers: a new JWT signing key ends every session
+docker compose up -d --force-recreate artex artex-runner
 ```
 
-Extracting into the existing `data/` is not a restore: files created after the backup stay next to the restored
-SQLite index and workspaces. The archive is only consistent if `artex` and `artex-runner` were stopped while
-`--with-data` ran, because `data/traffic/_index/index.sqlite` is a live SQLite database in WAL mode. The backup
-contains neither `./skills`, `.env` nor `jwt.key`. The full sequence, with the checks after the start, is in the
-README, "Backups".
+Go on after step 3 only when it printed `restore ok`; otherwise fix the cause and repeat step 3 from `dropdb`
+(`set -o pipefail` and `ON_ERROR_STOP=1` make a broken archive or a failing statement, such as a missing
+`artex_signal` role, see "Restore." of the `5004` recipe above, stop the restore). Extracting into the existing `data/` is not a restore: files
+created after the backup stay next to the restored SQLite index and workspaces. Recreate the containers rather than
+start them: a kept container keeps its `/app/jwt.key`, and with it the restored database undoes every session
+revocation made after the dump. The archive is only consistent if `artex`, `artex-runner` and the task containers
+were stopped while `--with-data` ran, because `data/traffic/_index/index.sqlite` is a live SQLite database in WAL
+mode. The backup contains neither `./skills`, `.env` nor `jwt.key`. The same sequence, with explanations and the
+checks after the start, is in the README, "Backups".
 
 **Check the database name after a restore.** If the DSN names a database that does not exist on the server, ARTEX
 creates it and starts as a fresh installation: an empty schema, a new ledger, the first-run setup. It does not
