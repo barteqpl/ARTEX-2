@@ -51,9 +51,15 @@ func main() {
 
 func redact(s, dsn string) string { return strings.ReplaceAll(s, dsn, "<dsn>") }
 
+// refusedMarker is the text of db.ErrASMLegacyImportRefused (#386 option B, #675), which every refusal of the legacy
+// import wraps. It is matched as text because the probe also builds in trees that do not have that error (the tag, and
+// a target without #675); a "connection refused" or any other failure is not a refusal.
+const refusedMarker = "asm legacy import refused"
+
 // start is what a start of the release does to the database: db.Open (which refuses a ledger it does not understand
 // before it writes), then the one-time legacy import of every schedule without a marker, one call each, as
-// server/asm_legacy_import.go does. A failed or refused import of one schedule is reported and the others go on.
+// server/asm_legacy_import.go does. A refused import of one schedule is reported and the others go on; an import that
+// fails for any other reason is reported, the others go on, and the start fails (exit status 1).
 func start(dsn string) error {
 	d, err := db.Open(dsn)
 	if err != nil {
@@ -65,18 +71,23 @@ func start(dsn string) error {
 	if err != nil {
 		return fmt.Errorf("pending: %w", err)
 	}
+	failed := 0
 	for _, id := range ids {
 		rep, err := d.ImportASMLegacyHistory(ctx, id, db.DefaultASMLegacyImportLimits)
 		switch {
-		case err != nil && strings.Contains(err.Error(), "refused"):
+		case err != nil && strings.Contains(err.Error(), refusedMarker):
 			fmt.Printf("import schedule=%d refused\n", id)
 		case err != nil:
+			failed++
 			fmt.Printf("import schedule=%d failed\n", id)
 		default:
 			c := rep.Counts
 			fmt.Printf("import schedule=%d imported runs=%d observations=%d assets=%d already=%v over_cap=%v\n",
 				id, c.RunsImported, c.Observations, c.AssetsImported, rep.AlreadyImported, rep.OverCap)
 		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d of %d legacy imports failed (not refused)", failed, len(ids))
 	}
 	fmt.Printf("start ok pending_before=%d\n", len(ids))
 	return nil
