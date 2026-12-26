@@ -43,8 +43,8 @@ func pgClientEnv(t *testing.T, dsn string) []string {
 var clientMajor = regexp.MustCompile(`\(PostgreSQL\) (\d+)`)
 
 // requirePGClient fails, it never skips (the upgrade gate counts a skip as a failure), unless tool is on PATH
-// with a major version of at least the server's: an older pg_dump refuses a newer server.
-func requirePGClient(t *testing.T, tool string, serverMajor int) {
+// with a major version of at least the server's: an older pg_dump refuses a newer server. It returns the major.
+func requirePGClient(t *testing.T, tool string, serverMajor int) int {
 	t.Helper()
 	out, err := exec.Command(tool, "--version").Output()
 	if err != nil {
@@ -54,9 +54,37 @@ func requirePGClient(t *testing.T, tool string, serverMajor int) {
 	if m == nil {
 		t.Fatalf("%s --version printed no PostgreSQL version", tool)
 	}
-	if v, _ := strconv.Atoi(m[1]); v < serverMajor {
+	v, _ := strconv.Atoi(m[1])
+	if v < serverMajor {
 		t.Fatalf("%s is PostgreSQL %d, the server is %d: install the client tools of PostgreSQL %d or newer", tool, v, serverMajor, serverMajor)
 	}
+	t.Logf("%s: %s", tool, strings.TrimSpace(string(out)))
+	return v
+}
+
+// newerClientSettings are the session settings that a pg_dump newer than the server writes into the header of
+// a plain dump and the older server does not know. They set a timeout for the restore session only; no schema
+// object depends on them. scripts/backup.sh runs the pg_dump of the database container, which has the
+// server's major, so a real backup never contains them. The CI runner's client tools can be newer.
+var newerClientSettings = map[string]int{ // line -> the first server major that knows the setting
+	"SET transaction_timeout = 0;": 17,
+}
+
+// dropNewerClientSettings removes, from a dump of a newer pg_dump, the header lines of newerClientSettings
+// that the server does not know, and nothing else; the restore keeps ON_ERROR_STOP for every other line.
+func dropNewerClientSettings(t *testing.T, dump []byte, serverMajor int) []byte {
+	t.Helper()
+	lines := strings.SplitAfter(string(dump), "\n")
+	var b strings.Builder
+	b.Grow(len(dump))
+	for _, l := range lines {
+		if since, ok := newerClientSettings[strings.TrimRight(l, "\n")]; ok && serverMajor < since {
+			t.Logf("dropped %q from the dump of the newer pg_dump (PostgreSQL %d does not know it)", strings.TrimSpace(l), serverMajor)
+			continue
+		}
+		b.WriteString(l)
+	}
+	return []byte(b.String())
 }
 
 // runPGClient runs tool and fails with its exit status. Its standard error is only shown when it carries no
@@ -97,7 +125,7 @@ func TestUpgradeDumpAndRestoreIntoAFreshDatabaseHasNoDrift(t *testing.T) {
 	if err := d.QueryRowContext(ctx, `SELECT current_setting('server_version_num')::int / 10000`).Scan(&major); err != nil {
 		t.Fatal("read the server version failed")
 	}
-	requirePGClient(t, "pg_dump", major)
+	dumpMajor := requirePGClient(t, "pg_dump", major)
 	requirePGClient(t, "psql", major)
 
 	var dump bytes.Buffer
@@ -106,9 +134,14 @@ func TestUpgradeDumpAndRestoreIntoAFreshDatabaseHasNoDrift(t *testing.T) {
 		t.Fatal("the dump does not contain the CHECK of migration 5024")
 	}
 
+	restore := dump.Bytes()
+	if dumpMajor > major {
+		restore = dropNewerClientSettings(t, restore, major)
+	}
+
 	dst := dbtest.TempDatabase(t, srv, "dumpdst")
 	var out bytes.Buffer
-	runPGClient(t, ctx, pgClientEnv(t, dst.DSN), dump.Bytes(), &out, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1")
+	runPGClient(t, ctx, pgClientEnv(t, dst.DSN), restore, &out, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1")
 
 	// The restored database lists exactly the reference catalog ...
 	if diff := dbtest.DiffLines(loadReference(t), dbtest.Lines(dst.Catalog(t, dst.Conn(t)))); len(diff) > 0 {
