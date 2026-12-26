@@ -298,16 +298,21 @@ done
 if [ "${#newer[@]}" -eq 0 ]; then notrun P3 "the target has no migration newer than $tag_last"
 elif [ "$p3" -eq 0 ]; then pass P3 "every newer migration (${newer[*]}) has a rollback recipe and is downgrade-safe: yes"; fi
 
-# P4: the restore command of the target's README. Continuation lines are joined, indentation dropped.
+# P4: the restore command of the target's README. Continuation lines are joined, indentation dropped. A form this gate
+# does not know fails P4 (and with it C2 and D4): review the new form, then add it here.
 KNOWN_RESTORE=(
   'gunzip -c backups/artex-db-<timestamp>.sql.gz | PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
   'gunzip -c backups/artex-db-<timestamp>.sql.gz | PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 )
 KNOWN_DROPDB='PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres dropdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
 KNOWN_CREATEDB='PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres createdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
+# The README may give dropdb, createdb and the restore as three lines, or chained with && on one line (PR #722).
+KNOWN_CHAIN="$KNOWN_DROPDB && $KNOWN_CREATEDB && "
 README_RESTORE=""; README_DROPCREATE=0; README_PIPEFAIL=0
 sed -e ':a' -e '/\\$/{N;s/\\\n[[:space:]]*//;ba}' "$WORK/head/README.md" | sed 's/^[[:space:]]*//' >"$WORK/readme.joined"
-mapfile -t rcands < <(grep -E '^gunzip -c backups/artex-db-' "$WORK/readme.joined" | sed 's/[[:space:]]*&& echo restore ok$//' | sort -u)
+mapfile -t rcands < <({ grep -E '^gunzip -c backups/artex-db-' "$WORK/readme.joined" || true
+  grep -F -- "$KNOWN_CHAIN" "$WORK/readme.joined" | while IFS= read -r l; do printf '%s\n' "${l#*"$KNOWN_CHAIN"}"; done; } \
+  | sed 's/[[:space:]]*&& echo restore ok$//' | sort -u)
 if [ "${#rcands[@]}" -ne 1 ]; then
   fail P4 "the target README has ${#rcands[@]} distinct restore commands (want 1):"; printf '    %s\n' "${rcands[@]}" >&2
 else
@@ -316,7 +321,8 @@ else
     fail P4 "the restore command of the target README is not one this gate knows; update KNOWN_RESTORE after review. README: ${rcands[0]}"
   else
     if grep -q 'dropdb\|createdb' "$WORK/readme.joined"; then
-      if grep -qxF -- "$KNOWN_DROPDB" "$WORK/readme.joined" && grep -qxF -- "$KNOWN_CREATEDB" "$WORK/readme.joined"; then README_DROPCREATE=1
+      if { grep -qxF -- "$KNOWN_DROPDB" "$WORK/readme.joined" && grep -qxF -- "$KNOWN_CREATEDB" "$WORK/readme.joined"; } \
+         || grep -qF -- "$KNOWN_CHAIN" "$WORK/readme.joined"; then README_DROPCREATE=1
       else fail P4 "the target README names dropdb/createdb, but not in the form this gate knows"; README_RESTORE=""; fi
     fi
     grep -qxF 'set -o pipefail' "$WORK/readme.joined" && README_PIPEFAIL=1
@@ -788,7 +794,9 @@ if backup "$WORK/head/scripts/backup.sh" "$C" "$WORK/backups" "$WORK/backup-c.lo
     fail C2 "the README restore into the second container failed"; fail C2b "no restore"
   fi
   # C5 (INFO): the same restore on a cluster whose superuser has another name (a new host with another .env).
-  if start_pg "$CONTAINER_X" "$PG_PORT_X" "$PG_USER_X" "$PG_PASS_X" "$C"; then
+  if [ -z "$README_RESTORE" ]; then
+    info "C5 NOT_RUN: no known README restore command (P4)"
+  elif start_pg "$CONTAINER_X" "$PG_PORT_X" "$PG_USER_X" "$PG_PASS_X" "$C"; then
     if readme_restore "$dump" "$C@x" "$WORK/restore-x.log" 2>/dev/null; then
       info "C5 the restore into a container whose POSTGRES_USER differs ($PG_USER_X) succeeds"
     else
