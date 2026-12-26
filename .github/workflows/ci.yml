@@ -118,9 +118,25 @@ jobs:
         env:
           ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest_race?sslmode=disable
 
+        # ./db runs in the two steps below, not here (#559).
         run: >-
-          go test -race -timeout 25m -p 1 ./agent ./cmd/artex ./config ./db ./db/dbtest ./evidence ./guard
+          go test -race -timeout 25m -p 1 ./agent ./cmd/artex ./config ./db/dbtest ./evidence ./guard
           ./intercept ./llmpool ./llmrec ./mcphttp ./notify ./sidequestion ./traffic ./llmreplay/... ./replaytest
+      - name: go test -race ./db (upgrade tests)
+        # ./db is one test binary, and -timeout applies to each binary: under -race it took
+        # 1031-1462 s of its 1500 s on shared runners, and the dump-and-restore test added for
+        # the restore drift (#725) costs another 100-120 s. Its tests are split in two
+        # binaries instead of raising the timeout. -run below and -skip in the next step take
+        # the same pattern, so every test runs in exactly one of the two steps; both steps are
+        # required, without continue-on-error, and keep the 25 minute timeout.
+        # The upgrade tests work in their own temporary databases (<database>_<package>_upg_<case>).
+        env:
+          ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest_race?sslmode=disable
+        run: go test -race -timeout 25m -p 1 -run '^TestUpgrade' ./db
+      - name: go test -race ./db (all other tests)
+        env:
+          ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest_race?sslmode=disable
+        run: go test -race -timeout 25m -p 1 -skip '^TestUpgrade' ./db
       - name: Norma server adapter races
         run: go test -race ./server -run 'TestNormaRetry|TestNormaOpaque|TestFixedEndpointConnection' -timeout=180s
 
