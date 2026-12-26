@@ -1069,7 +1069,7 @@ scenario_d() {
     key0="$(grep ' ./secrets/evidence-id.key$' "$WORK/up.m0" | awk '$1=="sha256"{print $2}' || true)"
     if srv_start head "$WORK/bin-head3" "$DR" "$INST/data"; then
       drift_none D7b "the target start on its restored backup"
-      key1="$(sha256sum <"$INST/data/secrets/evidence-id.key" 2>/dev/null | cut -d' ' -f1 || true)"
+      key1=""; [ -f "$INST/data/secrets/evidence-id.key" ] && key1="$(sha256sum <"$INST/data/secrets/evidence-id.key" | cut -d' ' -f1)"
       if [ -d "$WORK/head/evidenceid" ]; then
         { [ -n "$key0" ] && [ "$key0" = "$key1" ] && ! grep -q '\[evidence\] WARNING' "$SRV_LOG"; } \
           && pass D7c "the evidence public-ID key comes back from the backup and is used unchanged (no warning)" \
