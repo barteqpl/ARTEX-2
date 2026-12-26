@@ -4,6 +4,20 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Removed: fingerprintx from the images (Refs #553, Refs #559)
+
+- bbot's `--install-all-deps` installed the `fingerprintx` binary (built with Go 1.19.5; Critical findings in the Go standard
+  library, among them CVE-2023-24538, CVE-2023-24540, CVE-2024-24790 and CVE-2025-68121). The root `Dockerfile` and
+  `docker/base/Dockerfile` now remove the binary and bbot's `fingerprintx` module from the bbot venv. Removing only the
+  binary was not enough: with `--no-deps` a scan still loaded the module without an error, and without `--no-deps` bbot
+  downloaded the binary again. Now `-m fingerprintx` and the `tech-detect` preset stop with `Could not find scan module`
+  before the scan starts (bbot exits 0), and the `service-enum` flag is gone. Both Dockerfiles check that with a dry run;
+  `docker/base/check-tools.sh` has rows that fail if the binary or module is present or the dry run does not stop.
+- The bbot-recon skill no longer lists `fingerprintx`, names `nmap -sV` for service detection, and says that bbot's
+  `legba` and `medusa` modules get almost no input without it (they act on `PROTOCOL` events); credential testing runs
+  the standalone `legba` against services `nmap -sV` confirmed. A maintained, security-verified replacement is tracked
+  separately.
+
 ### Fixed: bbot's legba module can run in the panel image (Closes #691)
 
 - The root `Dockerfile` leaves the `legba` binary in bbot's temp directory no longer. Like `docker/base/Dockerfile`,

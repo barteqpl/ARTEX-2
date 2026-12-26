@@ -208,6 +208,15 @@ RUN set -eux; \
     # preset or skill enables it, and its binary carries Critical/High findings from an old Go toolchain (#212).
     # Remove the binary: a scan that enables the module fails loudly instead of running a vulnerable tool.
     rm -rf /opt/bbot-home/.bbot/tools/trajan; [ ! -e /opt/bbot-home/.bbot/tools/trajan ]; \
+    # fingerprintx (service fingerprinting) is installed the same way; its binary is built with Go 1.19.5 and carries
+    # Critical findings in the Go standard library (#553). Removing the binary alone is not enough: with --no-deps a
+    # scan still loads the module without an error, and without --no-deps bbot downloads the binary again. So the
+    # module goes too: `-m fingerprintx` and the tech-detect preset then stop with `Could not find scan module` before
+    # the scan starts. Service detection is nmap -sV (the bbot-recon skill says so).
+    bm=/opt/bbot/lib/python3.12/site-packages/bbot/modules; \
+    [ -f "$bm/fingerprintx.py" ] && [ -f /opt/bbot-home/.bbot/tools/fingerprintx ]; \
+    rm -f /opt/bbot-home/.bbot/tools/fingerprintx "$bm/fingerprintx.py" "$bm"/__pycache__/fingerprintx.*.pyc; \
+    [ -z "$(find /opt/bbot /opt/bbot-home -name 'fingerprintx*' ! -path '*/test/*')" ]; \
     # legba (#691): bbot's installer leaves the binary in its temp directory, but the legba module runs plain
     # `legba`, and scans use --no-deps. Move it into the tools directory (the tool home gets its link below), link it
     # into /usr/local/bin and check it against the pinned sha256, as docker/base/Dockerfile does.
@@ -222,6 +231,9 @@ RUN set -eux; \
     bbot -c modules.gowitness.version=${GOWITNESS_VERSION} -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness >/dev/null 2>&1 || true; \
     bbot -c modules.gowitness.version=${GOWITNESS_VERSION} -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness --no-color >/tmp/bbot-dry.log 2>&1 || true; \
     ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }; \
+    bbot --dry-run --no-deps -y -t example.com -m fingerprintx --no-color >/tmp/bbot-fx.log 2>&1 || true; \
+    grep -qF 'Could not find scan module "fingerprintx"' /tmp/bbot-fx.log || { cat /tmp/bbot-fx.log; exit 1; }; \
+    rm -f /tmp/bbot-fx.log; \
     chmod -R a+rX /opt/bbot-home; \
     th=/home/artex-tool; bh=/opt/bbot-home/.bbot; \
     mkdir -p "$th/.bbot" "$th/.bbot/tools" "$th/.bbot/lib" "$th/.bbot/cache" "$th/.bbot/cache/depsinstaller"; \
