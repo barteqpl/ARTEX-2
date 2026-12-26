@@ -222,7 +222,7 @@ RUN --mount=type=bind,source=check-tools.sh,target=/mnt/check-tools.sh \
     # module goes too: `-m fingerprintx` and the tech-detect preset then stop with `Could not find scan module` before
     # the scan starts. Service detection is nmap -sV (the bbot-recon skill says so).
     bm=/opt/bbot/lib/python3.12/site-packages/bbot/modules; \
-    [ -f "$bm/fingerprintx.py" ] && [ -f /opt/bbot-home/.bbot/tools/fingerprintx ]; \
+    [ -f "$bm/fingerprintx.py" ]; [ -f /opt/bbot-home/.bbot/tools/fingerprintx ]; \
     rm -f /opt/bbot-home/.bbot/tools/fingerprintx "$bm/fingerprintx.py" "$bm"/__pycache__/fingerprintx.*.pyc; \
     [ -z "$(find /opt/bbot /opt/bbot-home -name 'fingerprintx*' ! -path '*/test/*')" ]; \
     [ -L "$bh/tools/chrome-linux" ]; \
