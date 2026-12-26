@@ -311,7 +311,11 @@ KNOWN_CHAIN="$KNOWN_DROPDB && $KNOWN_CREATEDB && "
 README_RESTORE=""; README_DROPCREATE=0; README_PIPEFAIL=0
 sed -e ':a' -e '/\\$/{N;s/\\\n[[:space:]]*//;ba}' "$WORK/head/README.md" | sed 's/^[[:space:]]*//' >"$WORK/readme.joined"
 mapfile -t rcands < <({ grep -E '^gunzip -c backups/artex-db-' "$WORK/readme.joined" || true
-  grep -F -- "$KNOWN_CHAIN" "$WORK/readme.joined" | while IFS= read -r l; do printf '%s\n' "${l#*"$KNOWN_CHAIN"}"; done; } \
+  # A chained line must be exactly KNOWN_CHAIN + restore (+ " && echo restore ok"): text before the chain is kept whole,
+  # so it can match no KNOWN_RESTORE form and fails P4 (an "rm -rf ./data && <chain>" README line must not pass).
+  grep -F -- "$KNOWN_CHAIN" "$WORK/readme.joined" | while IFS= read -r l; do
+    if [[ "$l" == "$KNOWN_CHAIN"* ]]; then printf '%s\n' "${l#"$KNOWN_CHAIN"}"; else printf '%s\n' "$l"; fi
+  done; } \
   | sed 's/[[:space:]]*&& echo restore ok$//' | sort -u)
 if [ "${#rcands[@]}" -ne 1 ]; then
   fail P4 "the target README has ${#rcands[@]} distinct restore commands (want 1):"; printf '    %s\n' "${rcands[@]}" >&2
@@ -322,7 +326,7 @@ else
   else
     if grep -q 'dropdb\|createdb' "$WORK/readme.joined"; then
       if { grep -qxF -- "$KNOWN_DROPDB" "$WORK/readme.joined" && grep -qxF -- "$KNOWN_CREATEDB" "$WORK/readme.joined"; } \
-         || grep -qF -- "$KNOWN_CHAIN" "$WORK/readme.joined"; then README_DROPCREATE=1
+         || grep -q -- "^$(printf '%s' "$KNOWN_CHAIN" | sed 's/[][\.*^$/]/\\&/g')" "$WORK/readme.joined"; then README_DROPCREATE=1
       else fail P4 "the target README names dropdb/createdb, but not in the form this gate knows"; README_RESTORE=""; fi
     fi
     grep -qxF 'set -o pipefail' "$WORK/readme.joined" && README_PIPEFAIL=1
