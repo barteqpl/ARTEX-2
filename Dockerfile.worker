@@ -11,9 +11,10 @@ ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/artex-exec-wrap ./cmd/artex-exec-wrap
 
 FROM debian:bookworm-slim
-# No SSH client (#748): openssh-client carries CVE-2026-60002 (client-side, no bookworm fix) and no shipped
-# workflow uses SSH; git in the worker talks HTTPS. git only Recommends ssh-client, so --no-install-recommends
-# keeps it out, and the check below fails the build if any package brings it back.
+# No OpenSSH client (#748): openssh-client carries CVE-2026-60002 (client-side, no bookworm fix) and no shipped
+# workflow uses SSH; git in the worker uses HTTPS remotes (curl still links libssh2 for sftp:// and scp://).
+# git only Recommends ssh-client, so --no-install-recommends keeps it out, and the checks below fail the build
+# if any package brings it or one of its binaries back.
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \

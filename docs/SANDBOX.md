@@ -58,14 +58,16 @@ in `required` mode (the default) agent commands run in the worker, in `off` mode
 | nuclei, httpx, katana, vulnx, ffuf, dalfox (pinned release binaries), sqlmap | yes | no |
 | bbot (venv `/opt/bbot`) with its preinstalled module tools, Playwright and Chromium | yes | no |
 | subfinder | no | no |
-| ssh client (`ssh`, `scp`, `sftp`) | no | no |
+| OpenSSH client (`ssh`, `scp`, `sftp`); curl keeps its libssh2 `sftp://`/`scp://` support | no | no |
 
 The worker stays minimal on purpose. A skill or prompt that names a tool from the panel column cannot run it in
 a `required`-mode task. subfinder is shipped in neither image: the only release (v2.17.0) carries known advisories
 and no fixed release exists, so it is back only after a fixed, verified version is pinned.
-Neither image has an SSH client (#748): `openssh-client` carried a client-side CRITICAL (CVE-2026-60002) with no
-bookworm fix, and nothing shipped uses SSH. git clones and fetches over HTTPS only; an `ssh://` or `git@host:`
-remote fails in both images. The worker build fails if a package brings `openssh-client` back.
+Neither image ships the OpenSSH client binaries (`ssh`, `scp`, `sftp`, `ssh-keyscan`; #748): `openssh-client`
+carried a client-side CRITICAL (CVE-2026-60002) with no bookworm fix, and nothing shipped uses it. git uses HTTPS
+remotes; an `ssh://` or `git@host:` remote fails in both images. curl (and nmap) still link libssh2, so
+`curl sftp://` and `curl scp://` remain available as curl protocols. The worker build fails if a package brings
+`openssh-client` or one of those binaries back.
 
 ### Disk-pressure guard
 
