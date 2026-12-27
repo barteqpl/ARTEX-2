@@ -175,8 +175,11 @@ ARG GOWITNESS_SHA256_ARM64=207f4abd2e6129f601346e44a3768e0549dd39a4498ee8602b177
 # (it needs Python 3.13 and a newer ansible-core than the bbot venv has).
 #  - Verification chain: wheel sha256 (pip --require-hashes) -> pinned MANIFEST.json sha256 -> the
 #    FILES.json sha256 recorded in MANIFEST.json -> every extracted file against its FILES.json sha256.
-#    An extracted file that is not in FILES.json, or differs from it, fails the build. Archive entries
-#    with an absolute path, a `..` component or a symlink type fail the build before anything is written.
+#    The build fails when a file is not in FILES.json or differs from it, when a FILES.json file outside
+#    the omitted set below is missing, when anything in the trees is a symlink (file or directory), or
+#    when the number of files is not ANSIBLE_COLLECTION_FILES (876 = 852 + 20 listed files + the two
+#    MANIFEST.json and FILES.json). The check runs again after bbot's installer. Archive entries with an
+#    absolute path, a `..` component or a symlink type fail the build before anything is written.
 #  - Omitted from the wheel compared with the Galaxy tarball (FILES.json still lists them, so they are
 #    the only files `collection verify` reports): community.general: tests/ (2454 files), docs/ (41),
 #    .github/ (17), .azure-pipelines/ (12), .devcontainer/ (4), .ansible-lint, .editorconfig,
@@ -186,16 +189,19 @@ ARG GOWITNESS_SHA256_ARM64=207f4abd2e6129f601346e44a3768e0549dd39a4498ee8602b177
 #    Galaxy tarball's LICENSES/GPL-3.0-or-later.txt symlink is a regular file with the same sha256.
 #  - There is no Galaxy fallback: if the wheel or a hash does not match, the build fails. Do not go back to
 #    an unpinned `ansible-galaxy collection install` or a floating version when Galaxy is available again.
-#  - Bump recipe (change the four ARGs together, in both Dockerfiles): pick an ansible release whose
+#  - Bump recipe (change the five ARGs together, in both Dockerfiles): pick an ansible release whose
 #    ansible-build-data <major>/ansible-<ver>.deps lists the wanted collection versions; take the wheel
 #    sha256 from https://pypi.org/pypi/ansible/<ver>/json (the py3-none-any wheel) and check its provenance
 #    (https://pypi.org/integrity/ansible/<ver>/ansible-<ver>-py3-none-any.whl/provenance: publisher
 #    GitHub ansible-community/ansible-build-data, workflow ansible-release.yml); then for each collection
 #    `unzip -p ansible-<ver>-py3-none-any.whl ansible_collections/community/<name>/MANIFEST.json | sha256sum`.
+#    ANSIBLE_COLLECTION_FILES is the count the check prints after a build with the new pins (it must equal
+#    the FILES.json entries outside the omitted set plus 4).
 ARG ANSIBLE_WHEEL_VERSION=15.1.0
 ARG ANSIBLE_WHEEL_SHA256=41746068bc0a87f9d574af37a2ad0666731e173ba6c92757643979db59c0f4d9
 ARG COMMUNITY_GENERAL_MANIFEST_SHA256=2f36138955c924f30ab6aa643721c5104f3e795672de621953f9693860ec0014
 ARG COMMUNITY_LIF_MANIFEST_SHA256=54250b53c47a747513146ea8c2b01260d0c69d6ded09b27929fb7c1a6e624168
+ARG ANSIBLE_COLLECTION_FILES=876
 # bbot keeps its dependencies under $HOME/.bbot, so the install runs with HOME=/opt/bbot-home:
 # a shared, root-owned tree that the tool user can read (chmod in the same RUN, so no layer
 # copies the files again). The tool home gets a link per tool (bbot needs the directories
@@ -244,13 +250,15 @@ RUN --mount=type=bind,source=check-tools.sh,target=/mnt/check-tools.sh \
     rm -rf "$aw"; \
     printf '%s  %s\n' "${COMMUNITY_GENERAL_MANIFEST_SHA256}" "$ac/ansible_collections/community/general/MANIFEST.json" "${COMMUNITY_LIF_MANIFEST_SHA256}" "$ac/ansible_collections/community/library_inventory_filtering_v1/MANIFEST.json" >/tmp/ansible-collections.sha256; \
     sha256sum -c /tmp/ansible-collections.sha256; \
-    /opt/bbot/bin/python -I -c 'import sys, os, json, hashlib; h = lambda f: hashlib.sha256(open(f, "rb").read()).hexdigest(); ls = lambda c: [os.path.relpath(os.path.join(r, f), c) for r, _, fs in os.walk(c) for f in fs]; fl = lambda c: {e["name"]: e["chksum_sha256"] for e in json.load(open(os.path.join(c, "FILES.json")))["files"] if e["ftype"] == "file"}; mf = lambda c: json.load(open(os.path.join(c, "MANIFEST.json")))["file_manifest_file"]["chksum_sha256"]; bad = lambda c, m: ([] if h(os.path.join(c, "FILES.json")) == mf(c) else ["FILES.json"]) + [x for x in ls(c) if x not in ("MANIFEST.json", "FILES.json") and (os.path.islink(os.path.join(c, x)) or m.get(x) != h(os.path.join(c, x)))]; e = [(c, x) for c in sys.argv[1:] for x in bad(c, fl(c))]; sys.exit("collection files not matching FILES.json: %r" % e[:20]) if e else print("collections: %d files match FILES.json" % sum(len(ls(c)) for c in sys.argv[1:]))' "$ac/ansible_collections/community/general" "$ac/ansible_collections/community/library_inventory_filtering_v1"; \
+    acchk='import sys, os, json, hashlib; h = lambda f: hashlib.sha256(open(f, "rb").read()).hexdigest(); om = lambda n: n.startswith(("tests/", "docs/", ".github/", ".azure-pipelines/", ".devcontainer/")) or ("/" not in n and n.startswith(".")); wk = lambda c: [(os.path.relpath(os.path.join(r, x), c), os.path.islink(os.path.join(r, x)), x in fs) for r, ds, fs in os.walk(c) for x in ds + fs]; fl = lambda c: {e["name"]: e["chksum_sha256"] for e in json.load(open(os.path.join(c, "FILES.json")))["files"] if e["ftype"] == "file"}; mf = lambda c: json.load(open(os.path.join(c, "MANIFEST.json")))["file_manifest_file"]["chksum_sha256"]; rf = lambda w: [n for n, l, f in w if f and not l]; bad = lambda c, w, m: ["symlink: " + n for n, l, f in w if l] + ([] if h(os.path.join(c, "FILES.json")) == mf(c) else ["FILES.json"]) + ["missing: " + n for n in sorted(set(k for k in m if not om(k)) - set(rf(w)))] + ["unlisted or changed: " + n for n in rf(w) if n not in ("MANIFEST.json", "FILES.json") and m.get(n) != h(os.path.join(c, n))]; e = [(c, x) for c in sys.argv[2:] for x in bad(c, wk(c), fl(c))]; n = sum(len(rf(wk(c))) for c in sys.argv[2:]); sys.exit("collection files do not match FILES.json: %r (%d files, %s expected)" % (e[:20], n, sys.argv[1])) if e or n != int(sys.argv[1]) else print("collections: %d files match FILES.json, none missing" % n)'; \
+    /opt/bbot/bin/python -I -c "$acchk" "${ANSIBLE_COLLECTION_FILES}" "$ac/ansible_collections/community/general" "$ac/ansible_collections/community/library_inventory_filtering_v1"; \
     # Under --install-all-deps the module defaults apply: the gowitness pin below does not change what is
     # installed (the replacement after this step does); the pin only keeps the later dry runs consistent.
     bbot -y --install-all-deps -c modules.gowitness.version=${GOWITNESS_VERSION} -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0; \
     bbot --version >/dev/null; \
     # bbot's installer found the seeded collections and left them as they were.
     sha256sum -c /tmp/ansible-collections.sha256; rm -f /tmp/ansible-collections.sha256; \
+    /opt/bbot/bin/python -I -c "$acchk" "${ANSIBLE_COLLECTION_FILES}" "$ac/ansible_collections/community/general" "$ac/ansible_collections/community/library_inventory_filtering_v1"; \
     # Replace the gowitness binary bbot installed (same path, mode and owner: get_url wrote it 0755 root).
     case "$TARGETARCH" in amd64) gw_sha="$GOWITNESS_SHA256_AMD64";; arm64) gw_sha="$GOWITNESS_SHA256_ARM64";; *) echo "unsupported TARGETARCH $TARGETARCH" >&2; exit 1;; esac; \
     [ -f "$bh/tools/gowitness" ]; \
