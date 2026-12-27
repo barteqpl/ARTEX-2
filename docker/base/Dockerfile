@@ -162,6 +162,21 @@ ARG BBOT_VERSION=3.0.2
 ARG GOWITNESS_VERSION=3.2.2
 ARG GOWITNESS_SHA256_AMD64=063ac21063ec96992a9bd7216bf05b3e96afa01a05e1a908490a2b42f573a12a
 ARG GOWITNESS_SHA256_ARM64=207f4abd2e6129f601346e44a3768e0549dd39a4498ee8602b1774b1a100c477
+# community.general (with its dependency community.library_inventory_filtering_v1): bbot's installer runs
+# `ansible-galaxy collection install community.general` without a version, which fetches whatever Galaxy
+# serves at build time and fails the build while galaxy.ansible.com is down. The collections are seeded
+# from the ansible wheel on PyPI instead: the wheel is pinned by its sha256 (ansible 15.1.0 ships
+# community.general 14.1.0 and community.library_inventory_filtering_v1 1.1.5, the versions Galaxy served
+# to the last successful build), and each MANIFEST.json is checked against the sha256 of the one
+# installed from Galaxy. MANIFEST.json holds the sha256 of FILES.json, which holds the sha256 of every
+# file; the wheel leaves out the collections' tests, docs and CI files, so `ansible-galaxy collection
+# verify` reports those as missing. ansible-galaxy then finds the collection installed and does not
+# contact Galaxy. Only the two collection trees are taken from the wheel; it is never pip-installed
+# (it needs Python 3.13 and a newer ansible-core than the bbot venv has).
+ARG ANSIBLE_WHEEL_VERSION=15.1.0
+ARG ANSIBLE_WHEEL_SHA256=41746068bc0a87f9d574af37a2ad0666731e173ba6c92757643979db59c0f4d9
+ARG COMMUNITY_GENERAL_MANIFEST_SHA256=2f36138955c924f30ab6aa643721c5104f3e795672de621953f9693860ec0014
+ARG COMMUNITY_LIF_MANIFEST_SHA256=54250b53c47a747513146ea8c2b01260d0c69d6ded09b27929fb7c1a6e624168
 # bbot keeps its dependencies under $HOME/.bbot, so the install runs with HOME=/opt/bbot-home:
 # a shared, root-owned tree that the tool user can read (chmod in the same RUN, so no layer
 # copies the files again). The tool home gets a link per tool (bbot needs the directories
@@ -201,10 +216,21 @@ RUN --mount=type=bind,source=check-tools.sh,target=/mnt/check-tools.sh \
     python -m venv /opt/bbot; \
     /opt/bbot/bin/pip install --no-cache-dir "bbot==${BBOT_VERSION}"; \
     ln -s /opt/bbot/bin/bbot /usr/local/bin/bbot; \
+    # Seed the pinned community collections (see the ARGs above) so bbot's installer does not need Galaxy.
+    aw="$(mktemp -d)"; ac=/opt/bbot-home/.ansible/collections; \
+    printf 'ansible==%s --hash=sha256:%s\n' "${ANSIBLE_WHEEL_VERSION}" "${ANSIBLE_WHEEL_SHA256}" >"$aw/req.txt"; \
+    /opt/bbot/bin/pip download --no-cache-dir --no-deps --only-binary=:all: --python-version 3.13 --require-hashes -r "$aw/req.txt" -d "$aw"; \
+    mkdir -p "$ac"; \
+    /opt/bbot/bin/python -I -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); p = ("ansible_collections/community/general/", "ansible_collections/community/library_inventory_filtering_v1/"); [z.extract(n, sys.argv[2]) for n in z.namelist() if n.startswith(p)]' "$aw/ansible-${ANSIBLE_WHEEL_VERSION}-py3-none-any.whl" "$ac"; \
+    rm -rf "$aw"; \
+    printf '%s  %s\n' "${COMMUNITY_GENERAL_MANIFEST_SHA256}" "$ac/ansible_collections/community/general/MANIFEST.json" "${COMMUNITY_LIF_MANIFEST_SHA256}" "$ac/ansible_collections/community/library_inventory_filtering_v1/MANIFEST.json" >/tmp/ansible-collections.sha256; \
+    sha256sum -c /tmp/ansible-collections.sha256; \
     # Under --install-all-deps the module defaults apply: the gowitness pin below does not change what is
     # installed (the replacement after this step does); the pin only keeps the later dry runs consistent.
     bbot -y --install-all-deps -c modules.gowitness.version=${GOWITNESS_VERSION} -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0; \
     bbot --version >/dev/null; \
+    # bbot's installer found the seeded collections and left them as they were.
+    sha256sum -c /tmp/ansible-collections.sha256; rm -f /tmp/ansible-collections.sha256; \
     # Replace the gowitness binary bbot installed (same path, mode and owner: get_url wrote it 0755 root).
     case "$TARGETARCH" in amd64) gw_sha="$GOWITNESS_SHA256_AMD64";; arm64) gw_sha="$GOWITNESS_SHA256_ARM64";; *) echo "unsupported TARGETARCH $TARGETARCH" >&2; exit 1;; esac; \
     [ -f "$bh/tools/gowitness" ]; \
