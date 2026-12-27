@@ -53,15 +53,19 @@ in `required` mode (the default) agent commands run in the worker, in `off` mode
 
 | Tool | Panel image (`Dockerfile`) | Worker image (`Dockerfile.worker`) |
 |---|---|---|
-| bash, ca-certificates, curl, dig/nslookup (`dnsutils`), git, ping, jq, netcat, nmap, python3, perl, ssh client, ps | yes | yes |
+| bash, ca-certificates, curl, dig/nslookup (`dnsutils`), git (HTTPS remotes), ping, jq, netcat, nmap, python3, perl, ps | yes | yes |
 | ripgrep, wget, vim, unzip, whois, telnet, Node.js and npm | yes | no |
 | nuclei, httpx, katana, vulnx, ffuf, dalfox (pinned release binaries), sqlmap | yes | no |
 | bbot (venv `/opt/bbot`) with its preinstalled module tools, Playwright and Chromium | yes | no |
 | subfinder | no | no |
+| ssh client (`ssh`, `scp`, `sftp`) | no | no |
 
 The worker stays minimal on purpose. A skill or prompt that names a tool from the panel column cannot run it in
 a `required`-mode task. subfinder is shipped in neither image: the only release (v2.17.0) carries known advisories
 and no fixed release exists, so it is back only after a fixed, verified version is pinned.
+Neither image has an SSH client (#748): `openssh-client` carried a client-side CRITICAL (CVE-2026-60002) with no
+bookworm fix, and nothing shipped uses SSH. git clones and fetches over HTTPS only; an `ssh://` or `git@host:`
+remote fails in both images. The worker build fails if a package brings `openssh-client` back.
 
 ### Disk-pressure guard
 

@@ -83,3 +83,25 @@ func TestSandboxDocDescribesToolProfiles(t *testing.T) {
 		}
 	}
 }
+
+// The worker ships no SSH client (#748): openssh-client carried a client-side CRITICAL with no bookworm fix and
+// nothing shipped uses SSH. The apt list must not name it, and the build must keep the check that fails when a
+// package brings it back.
+func TestWorkerImageHasNoSSHClient(t *testing.T) {
+	guard := false
+	for _, line := range codeLines(t, "../../Dockerfile.worker") {
+		if strings.Contains(line, "dpkg -s openssh-client") && strings.Contains(line, "exit 1") {
+			guard = true
+			continue
+		}
+		if strings.Contains(line, "openssh") {
+			t.Errorf("Dockerfile.worker names openssh: %s", line)
+		}
+		if strings.Contains(line, "apt-get install") && !strings.Contains(line, "--no-install-recommends") {
+			t.Errorf("Dockerfile.worker installs recommends (git recommends ssh-client): %s", line)
+		}
+	}
+	if !guard {
+		t.Error("Dockerfile.worker lost the check that fails the build when openssh-client is installed")
+	}
+}
