@@ -4,6 +4,38 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: a database restored from a 0.9.0m dump no longer reports schema drift (Refs #393, #559)
+
+- The startup drift report compared the text of `pg_get_constraintdef`. The CHECK of migration `5024` deparses as
+  `((a AND b) AND c)` after the migration and as `(a AND b AND c)` after `pg_dump` and a restore, so every restored
+  database logged `drift: 1 difference ... changed constraint asm_api_response_declarations.asm_api_response_declarations_description_check`
+  (upgrade gate scenario D, check D7b). The catalog now drops the parentheses of an AND chain nested in another AND
+  chain before it hashes a constraint (`db/catalog/normalize.go`); nothing else is normalized, and a definition the
+  normalization does not fully understand is hashed unchanged. The reference catalog is regenerated: three
+  constraint lines change (`asm_api_response_declarations_description_check`, `asm_api_operation_claim_changes_added_check`,
+  `asm_run_coverage_attempts_check`), no migration changes.
+- New test `TestUpgradeDumpAndRestoreIntoAFreshDatabaseHasNoDrift`: migrate, `pg_dump`, restore with `psql` into a
+  fresh database, start, require `drift: none`. The upgrade gate minimum is 263.
+
+### Fixed: bbot's legba module can run in the panel image (Closes #691)
+
+- The root `Dockerfile` leaves the `legba` binary in bbot's temp directory no longer. Like `docker/base/Dockerfile`,
+  it moves it into `/opt/bbot-home/.bbot/tools/legba`, links it into `/usr/local/bin` and into the tool home, and
+  checks it against a pinned per-architecture sha256 and its exact version (1.1.1). Before, `command -v legba`
+  failed for the tool user, so the bbot-recon skill's `legba` module (scans run with `--no-deps`) could not start.
+- The build checks as uid 30002 that `legba` is found on PATH and through the tool home's link.
+
+### Changed: the Sigma compiler's diskcache guard hooks imports and covers every mapped log source (Refs #551, #528)
+
+- `TestSigmaScriptNeverLoadsDiskcache` now compiles one benign rule with valid MITRE ATT&CK tags for each of the five
+  log sources of `scripts/detect/mapping.default.json`. A `sys.meta_path` hook refuses and records any attempt to
+  import `diskcache` or `sigma.data.mitre*`, and the modules loaded at exit are still checked. The new
+  `TestSigmaScriptImportGuardCatchesAForbiddenImport` is the positive control: a script that attempts both imports
+  must be caught, and neither module may end up loaded. Both run in the required `sigma-compiler` CI job, which now
+  expects 7 passing tests. No compiler, mapping or dependency change.
+- `docs/detection-validation.md` no longer says CI skips the real compiler tests, and gives the local reproduction
+  command (`scripts/sigma-compiler-gate.sh [VENV_DIR]`).
+
 ### Fixed: sandbox-required WebFetch and http tool reach in-scope domain targets again (Refs #658)
 
 - With `ARTEX_SANDBOX=required` (the default), the sandbox scope dialer passed the address it pinned to `TargetGuard`, which keyed its checked set by host name. Every directly dialled in-scope **domain** was therefore refused with `TARGET_POLICY_UNAVAILABLE` (the http tool showed `request failed: other`). Only IP literals worked. The guard now looks up the name the sandbox dialer pinned, and dials the sandbox's address only if it also checked that address for the same name and port. Both checks still apply, and a disagreement between them is refused. A proxy configured by name now matches as well. Unchanged: with capture on, required mode refuses the loopback recording proxy (#647).
@@ -51,6 +83,19 @@ All notable changes to this project are documented in this file. The format is b
 - The job is meant to become a required check: it has no paths filter, keeps `retries: 0`, and a report gate
   (`web/e2e-real/check-report.mjs`) fails it when a browser ran no tests or fewer than 25, or any test was skipped,
   flaky or failed. The Playwright report and traces are uploaded on failure.
+
+### Changed: a release publishes nothing unless the security audit of its commit passes (Refs #555)
+
+- Owner decision on #555 (option B): `release.yml` calls `security-audit.yml` (now also `workflow_call`) for the
+  commit it publishes, with the release tag as `release_candidate`. `release`, `ghcr`, `sandbox-images`,
+  `ghcr-signal` and `docker` all need it, so a failed, cancelled or skipped audit, a scanner error included, stops
+  every publication. The build jobs (`frontend`, `binaries`, `signal-test`) still run in parallel with it.
+- `scripts/security-audit.sh python` reads `ARTEX_AUDIT_CANDIDATE` (allowed in CI): an exception recorded for another
+  release lapses; one recorded for the candidate before its tag exists is checked as if the tag were on HEAD; an
+  existing candidate tag must point to the audited commit; a malformed candidate is a scanner error. It never keeps
+  an exception recorded for another release alive. `security-audit.yml` takes the same input on `workflow_dispatch`.
+- Option A: `docs/RELEASE-SIGNING.md` gains a pre-tag checklist item: the audit must be green on the exact release
+  candidate before the tag is created.
 
 ### Added: weekly Go, npm and Python security audit workflow, restrained Dependabot (Refs #555, #528)
 
