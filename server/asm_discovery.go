@@ -999,15 +999,25 @@ func (s *Server) asmCloseWork(ctx context.Context, ses *asmSession, rev asm.Work
 			continue
 		}
 		if err != nil {
+			// The failed and late attempts counted so far are still added: the error does not drop them.
+			if cerr := s.asmCloseWorkCounters(ctx, ses.run.ID, failed); cerr != nil {
+				log.Printf("[asm] run=%d close work counters: %v", ses.run.ID, cerr)
+			}
 			return fmt.Errorf("close work: %w", err)
 		}
 	}
+	return s.asmCloseWorkCounters(ctx, ses.run.ID, failed)
+}
+
+// asmCloseWorkCounters adds the failed and late coverage writes of asmCloseWork to the run's counters, with its own
+// bound.
+func (s *Server) asmCloseWorkCounters(ctx context.Context, runID int64, failed asmCounters) error {
 	if len(failed) == 0 {
 		return nil
 	}
-	cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
-	defer ccancel()
-	return s.asmAddCounters(cctx, ses.run.ID, failed)
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
+	defer cancel()
+	return s.asmAddCounters(cctx, runID, failed)
 }
 
 // asmAddCounters adds delta to the counters of a running run (a no-op once it has ended).

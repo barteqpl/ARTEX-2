@@ -313,3 +313,167 @@ func TestASMWriteSeqSuccessNearTheBoundIsNotStuck(t *testing.T) {
 		t.Fatal("a write that failed with its deadline must make the sequence stuck")
 	}
 }
+
+// asmCloseAfter closes the run's ledger (as asmSettleCalls does at the run's end) once at least k coverage writes were
+// stored, between two steps of a sequence.
+func asmCloseAfter(led *asmLedger, stored *atomic.Int64, k int64) {
+	go func() {
+		for stored.Load() < k {
+			time.Sleep(10 * time.Millisecond)
+		}
+		led.mu.Lock()
+		led.closed = true
+		led.mu.Unlock()
+	}()
+}
+
+// asmEnqueueStallItems plans the n items of asmDeferStallItems as durable work of the session's run and returns its
+// revision.
+func asmEnqueueStallItems(t *testing.T, f *asmFixture, ses *asmSession, n int) asm.WorkRevision {
+	t.Helper()
+	rev, err := asmDiscoveryRevision(ses)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.s.m.pg.EnqueueASMWorkCut(context.Background(), ses.run.ID, rev, 10*n, asm.DefaultWorkAttempts, asmDeferStallItems(n)); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	return rev
+}
+
+// asmClosedNotRun counts the run's dns_resolve entries whose outcome is not_run WINDOW_CLOSED.
+func asmClosedNotRun(f *asmFixture, runID int64) map[string]bool {
+	out := map[string]bool{}
+	for k, v := range f.covMap(runID) {
+		if len(k) > len(asm.CheckDNS) && k[:len(asm.CheckDNS)] == asm.CheckDNS && v == string(asm.CoverageNotRun)+"/"+asm.ReasonWindowClosed {
+			out[k[len(asm.CheckDNS)+1:]] = true
+		}
+	}
+	return out
+}
+
+// With the run's ledger open, asmCloseWork on a database that is slow but answers holds the ledger lock one item at a
+// time (the run's end waits about one item for it, not the batch) and closes every item.
+func TestASMCloseWorkHoldsTheLedgerOneItemAtATime(t *testing.T) {
+	f := discFixture(t, "")
+	run, ses := discSession(t, f)
+	led := f.s.asmRT().openLedger(run.ID)
+	const n, per = 30, 400 * time.Millisecond // the batch takes about 12 s, longer than asmWorkWrite
+	rev := asmEnqueueStallItems(t, f, ses, n)
+	var stored atomic.Int64
+	asmSlowCoverage(t, f, per, &stored)
+
+	stop := make(chan struct{})
+	longest := asmLedgerProbe(led, stop)
+	err := f.s.asmCloseWork(context.Background(), ses, rev, asm.ReasonWindowClosed)
+	close(stop)
+	wait := <-longest
+	f.s.asmRT().recordCov = nil
+	t.Logf("longest wait for the ledger lock during asmCloseWork of %d items at %v per write: %v", n, per, wait)
+	if err != nil {
+		t.Fatalf("asmCloseWork: %v", err)
+	}
+	if wait > asmWorkWrite/2 {
+		t.Errorf("the ledger lock was held %v at once, want about one item (%v), far less than the batch", wait, per)
+	}
+	if got := len(asmClosedNotRun(f, run.ID)); got != n || stored.Load() != n {
+		t.Fatalf("%d not_run attempts (%d stored), want %d", got, stored.Load(), n)
+	}
+}
+
+// asmCloseWork overtaken by the run's end part way: every item it closed is skipped with its not_run attempt, every
+// item after it stays planned (as it was), and each attempt not written is counted as a failed coverage write with
+// the run's coverage marked lost, never dropped silently.
+func TestASMCloseWorkLateItemsStayPlannedAndAreCounted(t *testing.T) {
+	f := discFixture(t, "")
+	run, ses := discSession(t, f)
+	led := f.s.asmRT().openLedger(run.ID)
+	const n, closeAfter = 30, 10
+	rev := asmEnqueueStallItems(t, f, ses, n)
+	var stored atomic.Int64
+	asmSlowCoverage(t, f, 100*time.Millisecond, &stored)
+	asmCloseAfter(led, &stored, closeAfter)
+	if err := f.s.asmCloseWork(context.Background(), ses, rev, asm.ReasonWindowClosed); err != nil {
+		t.Fatalf("asmCloseWork: %v", err)
+	}
+	f.s.asmRT().recordCov = nil
+	got := stored.Load()
+	if got < closeAfter || got >= n {
+		t.Fatalf("stored %d, want the run's end to overtake the batch part way (at least %d, fewer than %d)", got, closeAfter, n)
+	}
+	c := f.counters(run)
+	if got+c[asmCoverageWriteFailures] != n || !f.s.asmRT().coverageLost(run.ID) {
+		t.Fatalf("stored %d + failed %d != %d (counters %v), coverage lost %v: a late attempt was dropped silently",
+			got, c[asmCoverageWriteFailures], n, c, f.s.asmRT().coverageLost(run.ID))
+	}
+	notRun := asmClosedNotRun(f, run.ID)
+	planned, skipped := 0, 0
+	for _, w := range discWork(t, f, run.ID) {
+		switch w.State {
+		case asm.WorkPlanned:
+			planned++
+			if notRun[w.Item.Target] {
+				t.Errorf("late item %s stayed planned but has a not_run attempt", w.Item.Target)
+			}
+		case asm.WorkSkipped:
+			skipped++
+			if !notRun[w.Item.Target] {
+				t.Errorf("item %s was skipped without its not_run attempt", w.Item.Target)
+			}
+		default:
+			t.Errorf("item %s is %s", w.Item.Target, w.State)
+		}
+	}
+	if int64(skipped) != got || planned != n-skipped {
+		t.Errorf("%d skipped, %d planned; want %d skipped (the attempts stored) and the other %d planned", skipped, planned, got, n-int(got))
+	}
+}
+
+// asmRecordSteps overtaken by the run's end part way: each attempt is either stored or counted as a failed coverage
+// write with the run's coverage marked lost.
+func TestASMRecordStepsLateAttemptsAreCounted(t *testing.T) {
+	f := discFixture(t, "")
+	run, ses := discSession(t, f)
+	led := f.s.asmRT().openLedger(run.ID)
+	const n, closeAfter = 30, 10
+	var pairs [][2]string
+	for _, it := range asmDeferStallItems(n) {
+		pairs = append(pairs, [2]string{asm.CheckPortScan, it.Target})
+	}
+	var stored atomic.Int64
+	asmSlowCoverage(t, f, 100*time.Millisecond, &stored)
+	asmCloseAfter(led, &stored, closeAfter)
+	f.s.asmRecordSteps(context.Background(), ses, pairs, asm.CoverageBudgetExhausted, asmReasonBudget)
+	f.s.asmRT().recordCov = nil
+	got := stored.Load()
+	if got < closeAfter || got >= n {
+		t.Fatalf("stored %d, want the run's end to overtake the batch part way (at least %d, fewer than %d)", got, closeAfter, n)
+	}
+	c := f.counters(run)
+	if got+c[asmCoverageWriteFailures] != n || !f.s.asmRT().coverageLost(run.ID) {
+		t.Fatalf("stored %d + failed %d != %d (counters %v), coverage lost %v: a late attempt was dropped silently",
+			got, c[asmCoverageWriteFailures], n, c, f.s.asmRT().coverageLost(run.ID))
+	}
+}
+
+// An error that ends asmCloseWork early (here the database stopped answering: one write used up its bound, and the
+// next item's close fails at once) keeps the failed writes counted so far: they are added to the run's counters before
+// the error is returned.
+func TestASMCloseWorkErrorKeepsTheFailedCounters(t *testing.T) {
+	f := discFixture(t, "")
+	run, ses := discSession(t, f)
+	rev := asmEnqueueStallItems(t, f, ses, 3)
+	f.s.asmRT().recordCov = func(ctx context.Context, _ int64, _ asm.CoverageEntry) error {
+		<-ctx.Done() // never answers
+		return ctx.Err()
+	}
+	t.Cleanup(func() { f.s.asmRT().recordCov = nil })
+	err := f.s.asmCloseWork(context.Background(), ses, rev, asm.ReasonWindowClosed)
+	f.s.asmRT().recordCov = nil
+	if err == nil {
+		t.Fatal("asmCloseWork returned nil, want the close error after the database stopped answering")
+	}
+	if c := f.counters(run); c[asmCoverageWriteFailures] < 1 || !f.s.asmRT().coverageLost(run.ID) {
+		t.Fatalf("counters %v after %v: the failed write counted before the error was dropped", c, err)
+	}
+}
