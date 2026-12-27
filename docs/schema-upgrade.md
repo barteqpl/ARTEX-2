@@ -1530,7 +1530,9 @@ ARTEX_PG_DSN='postgres://USER:PASS@HOST:5432/DB?sslmode=disable' scripts/upgrade
   `TestLedger*`, `TestLoadMigrations*`, and `TestToolRag*`) with `go test -json`, and fails unless `go test` exits 0, at
   least `MIN_UPGRADE_TESTS` top-level tests passed and **none** skipped (a skipped test reads as passed
   in plain `go test`). It then runs `TestGitHistoryFixtures` and the migration tag check: every file of
-  `db/migrations/` that a release tag (`v*`) contains must exist byte-identical at `HEAD`, and the upstream files
+  `db/migrations/` that a fork release tag (`v*m`) contains must exist byte-identical at `HEAD` (upstream's own
+  tags, such as `v0.7.1`, are not fork releases and are not compared; the upstream files are checked against the pinned
+  commit instead), and the upstream files
   (numbered below 5000) must equal the pinned upstream commit `278de8b2e09a3702f77bbbd065ef35e4b7fdb1d0` when
   that object is in the repository (it is never fetched). Without a `.git` directory these comparisons are
   reported `NOT RUN`; `UPGRADE_GATE_REQUIRE_GIT=1` turns that into a failure (hosted CI sets it). Raise
@@ -1713,7 +1715,7 @@ reference line, one more `added` entry per shape, seven more gate tests).
 
 **Integrity controls for migration files.** A released file is checked by: the pins test (`TestMigrationPins`, no
 database); `.gitattributes` (`db/migrations/*.sql -text`: no line-ending conversion, because the checksum is over
-bytes); the gate's tag check (a file that a `v*` tag holds must be unchanged, undeleted and unrenamed at `HEAD`, and the
+bytes); the gate's tag check (a file that a fork release tag `v*m` holds must be unchanged, undeleted and unrenamed at `HEAD`, and the
 upstream files must equal the pinned upstream commit); and `.github/CODEOWNERS`, which names the owner for
 `db/migrations/`, `db/migrate.go`, `db/db.go`, `db/schema.sql`, `db/migrate_pins_test.go`, `scripts/upgrade-gate.sh`,
 `.github/workflows/`, `.gitattributes`, `.github/CODEOWNERS`, `db/upgrade_gatescript_test.go` and the rollback
