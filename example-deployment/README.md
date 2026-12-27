@@ -717,16 +717,10 @@ secrets. Repository-level details: [../README.md](../README.md#backups). With th
 [Backup of the account](#backup-of-the-account): the volume `artex-signal-data` is a live credential, and a database
 dump needs care when it is restored into a fresh volume.
 
-**The JWT signing key is in neither backup.** The server keeps `jwt.key` next to its executable, `/app/jwt.key` in
-the container (root, mode 0600), not in the data volume. It lives in the container's writable layer: it survives
-`docker compose restart` and stop/start, but recreating the container (`docker compose up -d` with a new image,
-`down` then `up`, `--force-recreate`) generates a new key. Every session token and the administrator's device
-cookie are then invalid, and every user must log in again; nothing else depends on the key. A `jwt.key` copied
-into the data volume is not used: the server renames it `jwt.key.ignored-<unix>` at start. Restoring an older
-database into a container that keeps its key undoes every session revocation made after the dump: a password
-change or reset, a forced administrator password, or disabling or deleting an account. Tokens issued before the
-dump that are still within their 7-day lifetime become valid again, and a disabled or deleted account comes back
-with them. Recreate the container after a restore to end every session.
+**The JWT signing key is in neither backup** (`/app/jwt.key`, in the container's writable layer). It survives
+`docker compose restart` and stop/start; a recreated container generates a new one, and a `jwt.key` copied into the
+data volume is not used (the server renames it `jwt.key.ignored-<unix>` at start). What a restore does to sessions
+is in the restore steps above.
 
 ## Stop and remove
 

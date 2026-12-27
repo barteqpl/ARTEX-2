@@ -202,14 +202,6 @@ gunzip -c backups/artex-db-<timestamp>.sql.gz | PGPASSWORD="$POSTGRES_PASSWORD" 
   docker compose exec -T -e PGPASSWORD postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
 ```
 
-**The JWT signing key is not backed up.** `--with-data` archives `./data`, but the server keeps `jwt.key` next to its
-executable (`config.BaseDir()`), which is `/app/jwt.key` in the image, in the container's writable layer, not in
-`./data`. It survives `docker compose restart`, but recreating the container (an upgrade, `docker compose up -d
---build`, `down` then `up`) generates a new key: every session token and the administrator's device cookie become
-invalid and every user must log in again. No other data depends on the key. A `jwt.key` placed in `./data` is not
-used; the server renames it `jwt.key.ignored-<unix>` at start. A binary install keeps the key next to the `artex`
-binary: copy it with the binary if you want sessions to survive a move.
-
 Daily cron example (03:20, operator crontab):
 
 ```
@@ -256,7 +248,9 @@ save:
 - `.env`, which holds the database password, the runner token and the other settings. Keep a copy where you keep
   secrets.
 - `jwt.key`, the JWT signing key, by design: the server keeps it next to its executable (`/app/jwt.key`, in the
-  container's writable layer), not in `./data`.
+  container's writable layer), not in `./data`. It survives `docker compose restart` and stop/start, a recreated
+  container generates a new one (see "Restoring a backup"), a `jwt.key` placed in `./data` is not used (the server
+  renames it `jwt.key.ignored-<unix>` at start), and a binary install keeps it next to the `artex` binary.
 
 ### Restoring a backup
 
