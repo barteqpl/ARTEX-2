@@ -366,14 +366,19 @@ func Activate(ctx context.Context, cfg Config) (*Isolation, error) {
 // linkProtection is check C11: the kernel's hard-link and symbolic-link protection
 // (fs.protected_hardlinks, fs.protected_symlinks; host-wide, readable in the container). Without
 // them a tool can put a link to a server file where the server works in a tool-writable directory,
-// so a value other than 1, or one that cannot be read, degrades the status.
+// so a value other than 1, or one that cannot be read, degrades the status. In an unprivileged LXD container
+// the two files belong to the host's root and even root may not read them; then the protection itself is tried.
 func linkProtection(procRoot string) (CheckResult, bool) {
 	var off []string
 	for _, p := range []struct{ file, what string }{
 		{"protected_hardlinks", "hard-link protection (fs.protected_hardlinks)"},
 		{"protected_symlinks", "symbolic-link protection (fs.protected_symlinks)"},
 	} {
-		if v, err := os.ReadFile(filepath.Join(procRoot, "sys", "fs", p.file)); err != nil || strings.TrimSpace(string(v)) != "1" {
+		v, err := readLinkSysctl(filepath.Join(procRoot, "sys", "fs", p.file))
+		if errors.Is(err, os.ErrPermission) && linkProtectionWorks(0o777|os.ModeSticky) {
+			continue
+		}
+		if err != nil || strings.TrimSpace(string(v)) != "1" {
 			off = append(off, p.what)
 		}
 	}
@@ -381,6 +386,30 @@ func linkProtection(procRoot string) (CheckResult, bool) {
 		return CheckResult{}, false
 	}
 	return CheckResult{ID: "C11", Detail: strings.Join(off, " and ") + " not enabled on the host", Degrades: true}, true
+}
+
+var readLinkSysctl = os.ReadFile // replaced in tests
+
+// linkProtectionWorks tries both protections in a new directory of the given mode (they apply to a sticky, world-writable
+// one): the tool user may hard-link its own file but not one of root, and root does not follow the tool user's symbolic
+// link. The settings are host-wide, so one directory stands for all. Anything unexpected is false.
+func linkProtectionWorks(mode os.FileMode) bool {
+	dir, err := os.MkdirTemp("", "artex-c11-")
+	if err != nil {
+		return false
+	}
+	defer os.RemoveAll(dir)
+	if os.WriteFile(filepath.Join(dir, "target"), nil, 0o600) != nil || os.Chmod(dir, mode) != nil {
+		return false
+	}
+	cmd := exec.Command(SetprivBin, fmt.Sprintf("--reuid=%d", ToolUID), fmt.Sprintf("--regid=%d", ToolGID), "--clear-groups", "--",
+		"/bin/sh", "-c", `cd "$1" && : >own && ln own own2 && ln -s target sym && ! ln target hard`, "sh", dir)
+	cmd.Env = []string{"PATH=/usr/bin:/bin"}
+	if cmd.Run() != nil {
+		return false
+	}
+	_, err = os.ReadFile(filepath.Join(dir, "sym"))
+	return errors.Is(err, os.ErrPermission)
 }
 
 func fileExists(p string) bool {

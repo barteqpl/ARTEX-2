@@ -293,6 +293,24 @@ func TestActivateLinkProtectionOffDegrades(t *testing.T) {
 	}
 }
 
+// In an unprivileged LXD container even root may not read the two settings (EACCES): then the protection itself is tried.
+func TestLinkProtectionUnreadable(t *testing.T) {
+	needRootForOwnership(t)
+	for _, name := range []string{"protected_hardlinks", "protected_symlinks"} {
+		if v, _ := os.ReadFile("/proc/sys/fs/" + name); string(v) != "1\n" {
+			t.Skipf("fs.%s is not known to be on here", name)
+		}
+	}
+	t.Cleanup(func() { readLinkSysctl = os.ReadFile })
+	readLinkSysctl = func(string) ([]byte, error) { return nil, os.ErrPermission }
+	if c, bad := linkProtection("/proc"); bad {
+		t.Errorf("both protections work, but %+v", c)
+	}
+	if linkProtectionWorks(0o777) {
+		t.Error("a symbolic link that root follows (no sticky bit) counts as protected")
+	}
+}
+
 // C10: leftovers keep being killed in the background and the reason clears when they are gone.
 func TestActivateLeftoversClearWhenTheyAreGone(t *testing.T) {
 	needRootForOwnership(t)

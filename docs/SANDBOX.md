@@ -16,7 +16,8 @@ from disposable per-task **worker** containers (`artex-worker:local`).
 3. **`artex-worker-<id>` (`artex-worker:local`)**: Runs as `30002:30002` (the panel's tool user, so the file tools and the worker share `data/tasks/<id>`),
    `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges:true`,
    `--pids-limit 512`, `--memory 2g`, `--cpus 2`, bounded `tmpfs` on `/tmp` and
-   `/home/exec`, mounted **only** with `/app/data/tasks/<id>:/workspace:rw`, and
+   `/home/exec`, mounted **only** with the task's own `/app/data/tasks/<id>` (read-write, at `/workspace` and at the
+   same path as in the panel, which is the one agents are given), and
    attached **only** to the per-task `internal: true` network `artex-task-<id>`.
 4. **`artex-egress-<id>` (`artex-egress-proxy:local`)**: Attached to
    `artex-task-<id>` and `egress-net`. Enforces the task's domain suffix and CIDR
@@ -121,6 +122,16 @@ docker compose up -d
 ```
 
 The three services are defined in `docker-compose.yml`; there is no overlay file.
+
+### Docker inside an unprivileged LXD container
+
+The container needs `security.nesting=true`. If every `docker run` ends with `invalid argument` (seen with Docker 29.1 on
+ZFS), Docker cannot mount its overlay: install `fuse-overlayfs`, put this in `/etc/docker/daemon.json` and restart Docker.
+Existing images and containers are not carried over.
+
+```json
+{"storage-driver": "fuse-overlayfs", "features": {"containerd-snapshotter": false}}
+```
 
 ## `ARTEX_SANDBOX=required` is the default
 
