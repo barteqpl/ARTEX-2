@@ -123,6 +123,18 @@ docker compose up -d
 
 The three services are defined in `docker-compose.yml`; there is no overlay file.
 
+### Task directory: two paths in the worker
+
+The worker has the task's directory at `/workspace` and at `<ARTEX_WORKSPACE_ROOT>/<id>` of the runner, by default
+`/app/data/tasks/<id>`. Agents are told the panel's path, `<data directory>/tasks/<id>`. The shipped Compose files make the
+two equal. A custom setup must do the same, otherwise commands that use the panel's path fail in the worker.
+
+- **New workers** have both paths.
+- **Workers that already exist** at an update keep their mounts, because Docker cannot add one. The runner adopts them as
+  they are, so that no running command is interrupted. They have only `/workspace`, as before.
+- To replace such a worker, pause the task, remove the container with `docker rm -f artex-worker-<id>` and resume the task.
+  Its next command starts a new worker. The files stay in the task's directory.
+
 ## `ARTEX_SANDBOX=required` is the default
 
 `ARTEX_SANDBOX` defaults to **`required`**. If

@@ -564,6 +564,13 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 
 	// Create worker container strictly matching CONTRACT.md §4.
 	if tc.workerID == "" {
+		// The worker gets the task's directory twice: agents are told the panel's path of their working directory
+		// (/app/data/tasks/<id>/...), so a command that uses it must work there too. Docker takes no relative target.
+		panelDir, err := filepath.Abs(b.localTaskDir(taskID))
+		if err != nil {
+			return nil, err
+		}
+		hostDir := b.hostTaskDir(ctx, taskID)
 		b.removeContainer(ctx, workerName)
 		proxyURL := fmt.Sprintf("http://%s:%d", proxyName, DefaultProxyPort)
 		socksURL := fmt.Sprintf("socks5h://%s:%d", proxyName, DefaultSocksPort)
@@ -602,12 +609,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 					"/tmp":       "rw,noexec,nosuid,size=512m",
 					"/home/exec": fmt.Sprintf("rw,nosuid,size=128m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
 				},
-				// The same directory twice: agents are told the panel's path of their working directory
-				// (/app/data/tasks/<id>/...), so a command that uses it must work here too.
-				"Binds": []string{
-					b.hostTaskDir(ctx, taskID) + ":/workspace:rw",
-					b.hostTaskDir(ctx, taskID) + ":" + b.localTaskDir(taskID) + ":rw",
-				},
+				"Binds":       []string{hostDir + ":/workspace:rw", hostDir + ":" + panelDir + ":rw"},
 				"NetworkMode": netName,
 			},
 		}
