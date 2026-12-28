@@ -602,12 +602,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 					"/tmp":       "rw,noexec,nosuid,size=512m",
 					"/home/exec": fmt.Sprintf("rw,nosuid,size=128m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
 				},
-				// The same directory twice: agents are told the panel's path of their working directory
-				// (/app/data/tasks/<id>/...), so a command that uses it must work here too.
-				"Binds": []string{
-					b.hostTaskDir(ctx, taskID) + ":/workspace:rw",
-					b.hostTaskDir(ctx, taskID) + ":" + b.localTaskDir(taskID) + ":rw",
-				},
+				"Binds":       []string{b.hostTaskDir(ctx, taskID) + ":/workspace:rw"},
 				"NetworkMode": netName,
 			},
 		}
