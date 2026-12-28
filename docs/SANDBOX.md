@@ -57,13 +57,15 @@ in `required` mode (the default) agent commands run in the worker, in `off` mode
 | ripgrep, wget, vim, unzip, whois, telnet, Node.js and npm | yes | no |
 | nuclei, httpx, katana, vulnx, ffuf, dalfox (pinned release binaries), sqlmap | yes | no |
 | bbot (venv `/opt/bbot`) with its preinstalled module tools (not jadx, see below), Playwright and Chromium | yes | no |
-| Java, jadx, and the C toolchain with its `-dev` packages (gcc, make, autoconf, automake, libtool, libssl-dev, libpcap0.8-dev) | no | no |
+| `file` (libmagic) | yes | no |
+| Removed in v0.9.0m with the build toolchain: binutils (strings, objdump, readelf, nm), lsb_release; java/jadx; the C toolchain with its `-dev` packages (gcc, make, autoconf, automake, libtool, libssl-dev, libpcap0.8-dev) | no | no |
 | subfinder | no | no |
 
 bbot's `--install-all-deps` pulls in Java (for its `jadx` module) and a C toolchain (to compile massdns, masscan and
 medusa). The panel build removes them again after the install, as the tools base `slim` variant does (#747): the
 compiled tools and every library they load stay, and the removed package names are listed in
-`/usr/share/artex/panel-removed-packages.txt` inside the image. bbot's `jadx` module therefore has no binary in the
+`/usr/share/artex/panel-removed-packages.txt` inside the image. `file` and its libmagic are kept on purpose; binutils
+(strings, objdump, readelf, nm) and lsb_release go with the toolchain. bbot's `jadx` module therefore has no binary in the
 panel image, and nothing installs Java again at run time: scans run with `--no-deps`, and bbot's core-dependency
 check finds its marker in the tool home. Java, jadx and the toolchain are in the `full` variant of the tools base
 image (`docker/base/Dockerfile`).

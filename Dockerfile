@@ -230,9 +230,11 @@ ARG ANSIBLE_COLLECTION_FILES=876
 # C toolchain with -dev packages (to compile massdns, masscan and medusa, and for its core dependencies), plus
 # python3-apt for Ansible. The compiled tools stay. Every library of every ELF file under the tool trees is marked
 # manual first (check-tools.sh scan-libs), plus libpcap0.8 (masscan opens it with dlopen, so ldd does not list it) and
-# libssl3; then those packages are purged with their now unused dependencies (among them linux-libc-dev, libc6-dev and
+# libssl3, and `file` with libmagic1 (a general-purpose command, kept on purpose); then those packages are purged with their now unused dependencies (among them linux-libc-dev, libc6-dev and
 # the libgd3/libavif/libheif/libaom3 chain that libc-devtools recommends), and the removed names are written to
-# /usr/share/artex/panel-removed-packages.txt. jadx is removed: it needs Java. Java, jadx and the toolchain stay
+# /usr/share/artex/panel-removed-packages.txt. binutils (strings, objdump, readelf, nm) and lsb_release go with the
+# toolchain. The build fails if `file` is gone, if libpcap0.8 is not installed or if masscan cannot load it (masscan
+# --iflist exits 0 even then, so its output is checked for the loopback interface). jadx is removed: it needs Java. Java, jadx and the toolchain stay
 # available in the tools base `full` variant. bbot looks for its build tools at every start, even with --no-deps, and
 # tries to install them when they are missing; a marker file named by a hash of its core dependency list, in its cache
 # directory, makes it skip that. The installer wrote the marker in the shared tree; a copy goes to the tool home.
@@ -300,7 +302,7 @@ RUN --mount=type=bind,source=docker/base/check-tools.sh,target=/mnt/check-tools.
     bash /mnt/check-tools.sh scan-libs >/tmp/scan-libs.out 2>/tmp/scan-libs.err; \
     cat /tmp/scan-libs.err; \
     if grep -E '^(MISSING|UNPARSED)' /tmp/scan-libs.out; then exit 1; fi; \
-    keep="libpcap0.8 libssl3"; \
+    keep="libpcap0.8 libssl3 file libmagic1"; \
     for lib in $(sed -n 's/^LIB //p' /tmp/scan-libs.out | sort -u); do \
       case "$lib" in /lib/*|/usr/lib/*|/lib64/*) ;; *) continue ;; esac; \
       pkg=$(dpkg -S "$lib" 2>/dev/null || dpkg -S "$(readlink -f "$lib")" 2>/dev/null || dpkg -S "/usr$lib" 2>/dev/null) \
@@ -324,6 +326,10 @@ RUN --mount=type=bind,source=docker/base/check-tools.sh,target=/mnt/check-tools.
     echo "removed:"; cat /usr/share/artex/panel-removed-packages.txt; \
     if command -v java || command -v javac || command -v gcc || command -v cc || command -v make; then exit 1; fi; \
     for p in linux-libc-dev libc6-dev libaom3 python3-apt; do if dpkg -s "$p" >/dev/null 2>&1; then echo "$p is still installed" >&2; exit 1; fi; done; \
+    file --version; \
+    dpkg -s libpcap0.8 >/dev/null; \
+    iflist=$("$bh/tools/masscan" --iflist 2>&1); printf '%s\n' "$iflist"; \
+    printf '%s\n' "$iflist" | grep -Eq '^ *[0-9]+ +lo[[:space:]]' || { echo "masscan cannot load libpcap" >&2; exit 1; }; \
     bash /mnt/check-tools.sh scan-libs >/tmp/scan-libs.out 2>/tmp/scan-libs.err; \
     if grep -E '^(MISSING|UNPARSED)' /tmp/scan-libs.out; then exit 1; fi; \
     rm -f /tmp/scan-libs.out /tmp/scan-libs.err /tmp/pkgs-before-purge /tmp/pkgs-after-purge; \
@@ -376,6 +382,7 @@ RUN npm install -g "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" "@playwright/cli@
     && chmod -R a+rX /opt/ms-playwright \
     && rm -rf /var/lib/apt/lists/* \
     && if command -v java || command -v gcc || command -v make; then exit 1; fi \
+    && file --version \
     && for p in linux-libc-dev libc6-dev libaom3 python3-apt; do if dpkg -s "$p" >/dev/null 2>&1; then echo "$p came back" >&2; exit 1; fi; done
 WORKDIR /app
 # Binary compiled from source in the build stage above.
