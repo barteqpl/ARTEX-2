@@ -102,8 +102,8 @@ func normalizeWorkTarget(k WorkKind, t string) (string, bool) {
 			return "", false
 		}
 		h, ip, ok := NormalizeHost(t)
-		// A dns_resolve item may name an address: a seed address, or a baseline asset recorded
-		// by its address. Its "resolution" is the address itself (the guard does no lookup for an address).
+		// A dns_resolve item may name a seed address, which is only listed: nothing resolves it, and the classifier
+		// refuses every other address.
 		if !ok || ip.IsValid() && k != WorkDNSResolve {
 			return "", false
 		}

@@ -379,7 +379,10 @@ func TestDiscoveryQueueRejectsMalformedItems(t *testing.T) {
 	for _, it := range []WorkItem{
 		{Kind: "port_scan", Target: "example.test"},
 		{Kind: WorkDNSResolve, Target: ""},
-		{Kind: WorkCTNames, Target: "192.0.2.1"}, // a CT item names a domain (dns_resolve may name an address: GR patch 0006)
+		{Kind: WorkSeedDomain, Target: "192.0.2.1"}, // only a dns_resolve item may name an address, never a range or a port
+		{Kind: WorkCTNames, Target: "192.0.2.1"},
+		{Kind: WorkDNSResolve, Target: "192.0.2.0/24"},
+		{Kind: WorkDNSResolve, Target: "192.0.2.1:80"},
 		{Kind: WorkSeedDomain, Target: "*.example.test"},
 		{Kind: WorkRDAPASN, Target: "example.test"},
 		{Kind: WorkRDAPASN, Target: "AS0"},

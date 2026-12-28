@@ -467,7 +467,6 @@ const COUNTER_LABELS: Record<string, string> = {
   assets: "Assets",
   findings: "Findings",
   seed_domains: "Seed domains",
-  seed_ips: "Seed IPs",
   owned_asns: "Owned ASNs",
   frozen_prefixes: "Frozen prefixes",
   asn_freeze_failed: "ASN freeze failures",

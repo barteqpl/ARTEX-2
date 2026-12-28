@@ -26,9 +26,8 @@ const (
 // with ParseScope; the zero value owns nothing.
 type Scope struct {
 	SeedDomains []string
-	// SeedIPs are owned public addresses with no name pointing at them: each is recorded as an
-	// asset by its address (a dns_resolve item whose target is the address), so the host scan and the probes reach it.
-	// Every one must be inside owned_cidrs and not excluded.
+	// SeedIPs are owned public addresses with no name pointing at them: a run lists each by its address (ADR 0022 C7) and
+	// scans it, with no DNS coverage. Every one must be inside owned_cidrs and not excluded.
 	SeedIPs        []netip.Addr
 	OwnedCIDRs     []netip.Prefix
 	OwnedASNs      []uint32
@@ -224,7 +223,7 @@ func ParseScope(data []byte, opts ScopeOptions) (*Scope, error) {
 			s.APIDocPaths = append([]string{}, *f.APIDocPaths...)
 		}
 	}
-	if len(s.SeedDomains) == 0 && len(s.SeedIPs) == 0 && len(s.OwnedCIDRs) == 0 && len(s.OwnedASNs) == 0 && len(errs) == 0 {
+	if len(s.SeedDomains) == 0 && len(s.OwnedCIDRs) == 0 && len(s.OwnedASNs) == 0 && len(errs) == 0 {
 		add("empty scope: need at least one of seed_domains, owned_cidrs, owned_asns")
 	}
 	if len(errs) > 0 {
