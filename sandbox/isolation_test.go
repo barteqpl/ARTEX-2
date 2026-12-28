@@ -6,9 +6,12 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -293,21 +296,191 @@ func TestActivateLinkProtectionOffDegrades(t *testing.T) {
 	}
 }
 
-// In an unprivileged LXD container even root may not read the two settings (EACCES): then the protection itself is tried.
-func TestLinkProtectionUnreadable(t *testing.T) {
+// asTool is a ScriptRunner that really runs the script as the tool user, without the drop chain of the image.
+func asTool(ctx context.Context, dir, script string) (string, error) {
+	cmd := exec.CommandContext(ctx, "bash", "-c", script)
+	cmd.Dir = dir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: ToolUID, Gid: ToolGID}}
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// needLinkProtection skips a test that tries the protections of this kernel when they are not known to be on.
+func needLinkProtection(t *testing.T) {
+	t.Helper()
 	needRootForOwnership(t)
 	for _, name := range []string{"protected_hardlinks", "protected_symlinks"} {
 		if v, _ := os.ReadFile("/proc/sys/fs/" + name); string(v) != "1\n" {
 			t.Skipf("fs.%s is not known to be on here", name)
 		}
 	}
-	t.Cleanup(func() { readLinkSysctl = os.ReadFile })
-	readLinkSysctl = func(string) ([]byte, error) { return nil, os.ErrPermission }
-	if c, bad := linkProtection("/proc"); bad {
-		t.Errorf("both protections work, but %+v", c)
+}
+
+const (
+	hardOff      = "hard-link protection (fs.protected_hardlinks) is not enabled"
+	hardUnproved = "hard-link protection (fs.protected_hardlinks) could not be verified"
+	symOff       = "symbolic-link protection (fs.protected_symlinks) is not enabled"
+	symUnproved  = "symbolic-link protection (fs.protected_symlinks) could not be verified"
+)
+
+// C11 where the settings cannot be read (unprivileged LXD): the protections are tried on this kernel, each one is
+// judged on its own, and whatever is not a proof degrades. A protection that is off is stood in for by a state in which
+// the kernel allows the same operation with the protection on.
+func TestLinkProtectionUnreadable(t *testing.T) {
+	needLinkProtection(t)
+	change := func(before, after func(shared string) error) ScriptRunner {
+		return func(ctx context.Context, dir, script string) (string, error) {
+			shared := filepath.Join(dir, "shared")
+			if before != nil {
+				if err := before(shared); err != nil {
+					t.Error(err)
+				}
+			}
+			out, err := asTool(ctx, dir, script)
+			if after != nil {
+				if err := after(shared); err != nil {
+					t.Error(err)
+				}
+			}
+			return out, err
+		}
 	}
-	if linkProtectionWorks(0o777) {
-		t.Error("a symbolic link that root follows (no sticky bit) counts as protected")
+	for name, c := range map[string]struct {
+		run  ScriptRunner
+		want []string // what C11 says; none: both are proved
+	}{
+		"both on": {asTool, nil},
+		"hard links are not refused": {change(func(d string) error { return os.Chmod(filepath.Join(d, "closed"), 0o666) }, nil),
+			[]string{hardOff}},
+		"symbolic links are followed": {change(nil, func(d string) error { return os.Chown(d, ToolUID, ToolGID) }),
+			[]string{symOff}},
+		"neither holds": {change(func(d string) error { return os.Chmod(filepath.Join(d, "closed"), 0o666) },
+			func(d string) error { return os.Chown(d, ToolUID, ToolGID) }), []string{hardOff, symOff}},
+		"no hard link can be made at all": {change(func(d string) error { return os.Remove(filepath.Join(d, "open")) }, nil),
+			[]string{hardUnproved}},
+		"the refused link fails for another reason": {change(func(d string) error { return os.WriteFile(filepath.Join(d, "closed.link"), nil, 0o600) }, nil),
+			[]string{hardUnproved}},
+		"root cannot follow any link": {change(nil, func(d string) error { return os.Remove(filepath.Join(d, "closed")) }),
+			[]string{symUnproved}},
+		"no answer": {func(context.Context, string, string) (string, error) { return "", nil },
+			[]string{hardUnproved, symUnproved}},
+		"the tool shell fails": {func(context.Context, string, string) (string, error) { return "", errors.New("no python3") },
+			[]string{hardUnproved, symUnproved}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newLinkEnv(t, syscall.EACCES)
+			self := e.cfg.Runner
+			e.cfg.Runner = func(ctx context.Context, dir, script string) (string, error) {
+				if script == linkTrialScript {
+					return c.run(ctx, dir, script)
+				}
+				return self(ctx, dir, script)
+			}
+			iso, err := Activate(t.Context(), e.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v, want := iso.View(), Degraded
+			if len(c.want) == 0 {
+				want = Enforced
+			}
+			if v.Status != want {
+				t.Errorf("view %+v, want %s", v, want)
+			}
+			for _, text := range []string{hardOff, hardUnproved, symOff, symUnproved} {
+				if got := strings.Contains(v.Reason, text); got != slices.Contains(c.want, text) {
+					t.Errorf("%q in the reason: %v\n%s", text, got, v.Reason)
+				}
+			}
+			if left, _ := filepath.Glob(filepath.Join(e.cfg.DataDir, "tasks", ".selfcheck-*")); len(left) != 0 {
+				t.Errorf("left behind: %v", left)
+			}
+		})
+	}
+}
+
+// newLinkEnv is an actEnv that the tool user can reach and whose two settings cannot be read (err) and belong to a root
+// that this container does not have, as in a user namespace.
+func newLinkEnv(t *testing.T, err error) *actEnv {
+	t.Helper()
+	e := newActEnv(t)
+	if err := os.Chmod(filepath.Dir(t.TempDir()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"protected_hardlinks", "protected_symlinks"} {
+		if err := os.Chown(filepath.Join(e.cfg.Layout.ProcRoot, "sys", "fs", name), 65534, 65534); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { readLinkSysctl = os.ReadFile })
+	readLinkSysctl = func(p string) ([]byte, error) { return nil, &os.PathError{Op: "open", Path: p, Err: err} }
+	return e
+}
+
+// Only EACCES on a file of a root outside the container is a reason to try. Any other failure degrades untried.
+func TestLinkProtectionOtherReadErrorsAreNotTried(t *testing.T) {
+	needRootForOwnership(t)
+	for name, c := range map[string]struct {
+		err   error
+		owner int
+	}{
+		"EPERM":                                  {syscall.EPERM, 65534},
+		"EIO":                                    {syscall.EIO, 65534},
+		"ENOENT":                                 {syscall.ENOENT, 65534},
+		"EACCES on a file of root here (an LSM)": {syscall.EACCES, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newLinkEnv(t, c.err)
+			for _, f := range []string{"protected_hardlinks", "protected_symlinks"} {
+				if err := os.Chown(filepath.Join(e.cfg.Layout.ProcRoot, "sys", "fs", f), c.owner, c.owner); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, bad := linkProtection(t.Context(), func(context.Context, string, string) (string, error) {
+				t.Error("the protections were tried")
+				return "", nil
+			}, e.cfg.Layout.ProcRoot, filepath.Join(e.cfg.DataDir, "tasks"))
+			if !bad || !got.Degrades || !strings.Contains(got.Detail, hardUnproved) || !strings.Contains(got.Detail, symUnproved) {
+				t.Errorf("%+v", got)
+			}
+		})
+	}
+}
+
+// A setting that can be read counts by its value, whatever a trial for the other one shows.
+func TestLinkProtectionReadsWhatItCan(t *testing.T) {
+	needLinkProtection(t)
+	for value, want := range map[string]string{"1\n": "", "0\n": hardOff} {
+		e := newLinkEnv(t, syscall.EACCES)
+		hidden := readLinkSysctl
+		readLinkSysctl = func(p string) ([]byte, error) {
+			if strings.HasSuffix(p, "protected_hardlinks") {
+				return []byte(value), nil
+			}
+			return hidden(p)
+		}
+		got, bad := linkProtection(t.Context(), asTool, e.cfg.Layout.ProcRoot, filepath.Join(e.cfg.DataDir, "tasks"))
+		if bad != (want != "") || !strings.Contains(got.Detail, want) || strings.Contains(got.Detail, "symbolic") {
+			t.Errorf("fs.protected_hardlinks = %q: %+v", value, got)
+		}
+	}
+}
+
+// A tool shell that does not end proves nothing, and does not hold the start up.
+func TestLinkProtectionTrialTimesOut(t *testing.T) {
+	needRootForOwnership(t)
+	e := newLinkEnv(t, syscall.EACCES)
+	old := linkTrialTimeout
+	linkTrialTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { linkTrialTimeout = old })
+	hangs := func(ctx context.Context, dir, _ string) (string, error) { return asTool(ctx, dir, "exec sleep 30") }
+	start := time.Now()
+	got, bad := linkProtection(t.Context(), hangs, e.cfg.Layout.ProcRoot, filepath.Join(e.cfg.DataDir, "tasks"))
+	if !bad || !strings.Contains(got.Detail, hardUnproved) || !strings.Contains(got.Detail, symUnproved) {
+		t.Errorf("%+v", got)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("took %s", d)
 	}
 }
 

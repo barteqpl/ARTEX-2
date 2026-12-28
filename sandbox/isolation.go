@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -345,10 +346,10 @@ func Activate(ctx context.Context, cfg Config) (*Isolation, error) {
 			return nil, lerr
 		}
 		failed := RunSelfCheck(ctx, run, in)
-		lease.Release()
-		if c, bad := linkProtection(l.ProcRoot); bad {
+		if c, bad := linkProtection(ctx, run, l.ProcRoot, in.WorkDirParent); bad {
 			failed = append(failed, c)
 		}
+		lease.Release()
 		iso.mu.Lock()
 		iso.failed = append(iso.failed, failed...)
 		iso.recompute()
@@ -366,50 +367,126 @@ func Activate(ctx context.Context, cfg Config) (*Isolation, error) {
 // linkProtection is check C11: the kernel's hard-link and symbolic-link protection
 // (fs.protected_hardlinks, fs.protected_symlinks; host-wide, readable in the container). Without
 // them a tool can put a link to a server file where the server works in a tool-writable directory,
-// so a value other than 1, or one that cannot be read, degrades the status. In an unprivileged LXD container
-// the two files belong to the host's root and even root may not read them; then the protection itself is tried.
-func linkProtection(procRoot string) (CheckResult, bool) {
-	var off []string
-	for _, p := range []struct{ file, what string }{
-		{"protected_hardlinks", "hard-link protection (fs.protected_hardlinks)"},
-		{"protected_symlinks", "symbolic-link protection (fs.protected_symlinks)"},
+// so a value other than 1, or one that cannot be read, degrades the status. One exception: where only
+// the host's root may read a setting (hostRootOnly), the protection itself is tried in tasksDir, and
+// only a proof that it works stands in for the value.
+func linkProtection(ctx context.Context, run ScriptRunner, procRoot, tasksDir string) (CheckResult, bool) {
+	var bad []string
+	var hard, sym error
+	try := sync.OnceFunc(func() { hard, sym = tryLinkProtection(ctx, run, tasksDir) })
+	for _, p := range []struct {
+		file, what string
+		tried      *error
+	}{
+		{"protected_hardlinks", "hard-link protection (fs.protected_hardlinks)", &hard},
+		{"protected_symlinks", "symbolic-link protection (fs.protected_symlinks)", &sym},
 	} {
-		v, err := readLinkSysctl(filepath.Join(procRoot, "sys", "fs", p.file))
-		if errors.Is(err, os.ErrPermission) && linkProtectionWorks(0o777|os.ModeSticky) {
-			continue
+		path := filepath.Join(procRoot, "sys", "fs", p.file)
+		v, err := readLinkSysctl(path)
+		switch {
+		case hostRootOnly(path, err):
+			try()
+			err = *p.tried
+		case err != nil:
+			err = fmt.Errorf("could not be verified: %w", err)
+		case strings.TrimSpace(string(v)) != "1":
+			err = errLinkProtectionOff
 		}
-		if err != nil || strings.TrimSpace(string(v)) != "1" {
-			off = append(off, p.what)
+		if err != nil {
+			bad = append(bad, p.what+" "+err.Error())
 		}
 	}
-	if len(off) == 0 {
+	if len(bad) == 0 {
 		return CheckResult{}, false
 	}
-	return CheckResult{ID: "C11", Detail: strings.Join(off, " and ") + " not enabled on the host", Degrades: true}, true
+	return CheckResult{ID: "C11", Detail: strings.Join(bad, "; "), Degrades: true}, true
 }
 
-var readLinkSysctl = os.ReadFile // replaced in tests
+var (
+	errLinkProtectionOff = errors.New("is not enabled on the host")
+	readLinkSysctl       = os.ReadFile      // replaced in tests
+	linkTrialTimeout     = 45 * time.Second // as for the self-check; tests shorten it
+)
 
-// linkProtectionWorks tries both protections in a new directory of the given mode (they apply to a sticky, world-writable
-// one): the tool user may hard-link its own file but not one of root, and root does not follow the tool user's symbolic
-// link. The settings are host-wide, so one directory stands for all. Anything unexpected is false.
-func linkProtectionWorks(mode os.FileMode) bool {
-	dir, err := os.MkdirTemp("", "artex-c11-")
-	if err != nil {
+// hostRootOnly reports the one read failure of a setting that is no reason to doubt it: EACCES (not EPERM) on a file
+// whose owner is not this container's root. In a user namespace, such as an unprivileged LXD container, the file
+// belongs to the host's root, and kernels that give it mode 0600 refuse everybody else.
+func hostRootOnly(path string, err error) bool {
+	if !errors.Is(err, syscall.EACCES) {
 		return false
+	}
+	fi, serr := os.Lstat(path)
+	if serr != nil {
+		return false
+	}
+	uid, ok := fileUID(fi)
+	return ok && uid != 0
+}
+
+// linkTrialScript is the tool user's part of tryLinkProtection. It prints ok or the errno name.
+const linkTrialScript = `python3 -I -S -c 'import errno, os
+def link(name):
+    try:
+        os.link("shared/" + name, "shared/" + name + ".link")
+        return "ok"
+    except OSError as e:
+        return errno.errorcode.get(e.errno, str(e.errno))
+print("c11.open=" + link("open"))
+print("c11.closed=" + link("closed"))
+os.symlink("closed", "shared/sym")'`
+
+// tryLinkProtection tries both protections in a new directory under tasksDir, where tools and the server really meet,
+// with the tool user's part done by a tool shell. nil means proved. Each verdict compares two attempts that differ
+// only in the mode the protection looks at, so a failure with another cause fails the first one too and proves nothing:
+//   - hard links: the tool user can link a file of root that it may read and write, and gets EPERM for one it may not;
+//   - symbolic links: root can follow the tool user's link, and gets EACCES once the directory is sticky.
+func tryLinkProtection(ctx context.Context, run ScriptRunner, tasksDir string) (hard, sym error) {
+	unproved := func(format string, a ...any) error { return fmt.Errorf("could not be verified: "+format, a...) }
+	dir, err := makeCheckDir(tasksDir)
+	if err != nil {
+		err = unproved("%w", err)
+		return err, err
 	}
 	defer os.RemoveAll(dir)
-	if os.WriteFile(filepath.Join(dir, "target"), nil, 0o600) != nil || os.Chmod(dir, mode) != nil {
-		return false
+	shared := filepath.Join(dir, "shared")
+	open, closed := filepath.Join(shared, "open"), filepath.Join(shared, "closed")
+	// Chmod, because the umask cuts the mode of a new file
+	if err := errors.Join(os.Mkdir(shared, 0o700), os.WriteFile(open, nil, 0o600), os.WriteFile(closed, nil, 0o600),
+		os.Chmod(open, 0o666), os.Chmod(shared, 0o777)); err != nil {
+		err = unproved("%w", err)
+		return err, err
 	}
-	cmd := exec.Command(SetprivBin, fmt.Sprintf("--reuid=%d", ToolUID), fmt.Sprintf("--regid=%d", ToolGID), "--clear-groups", "--",
-		"/bin/sh", "-c", `cd "$1" && : >own && ln own own2 && ln -s target sym && ! ln target hard`, "sh", dir)
-	cmd.Env = []string{"PATH=/usr/bin:/bin"}
-	if cmd.Run() != nil {
-		return false
+	cctx, cancel := context.WithTimeout(ctx, linkTrialTimeout)
+	defer cancel()
+	out, err := run(cctx, dir, linkTrialScript)
+	if err != nil {
+		err = unproved("the tool shell failed to run: %w", err)
+		return err, err
 	}
-	_, err = os.ReadFile(filepath.Join(dir, "sym"))
-	return errors.Is(err, os.ErrPermission)
+
+	kv := parseProbeOutput(out)
+	switch o, c := kv["c11.open"], kv["c11.closed"]; {
+	case o == "ok" && c == "EPERM":
+	case o == "ok" && c == "ok":
+		hard = errLinkProtectionOff
+	default:
+		hard = unproved("linking an open file: %q, a closed one: %q", o, c)
+	}
+
+	link := filepath.Join(shared, "sym")
+	if _, err := os.ReadFile(link); err != nil {
+		return hard, unproved("%w", err)
+	}
+	if err := os.Chmod(shared, 0o777|os.ModeSticky); err != nil {
+		return hard, unproved("%w", err)
+	}
+	switch _, err := os.ReadFile(link); {
+	case err == nil:
+		sym = errLinkProtectionOff
+	case !errors.Is(err, syscall.EACCES):
+		sym = unproved("%w", err)
+	}
+	return hard, sym
 }
 
 func fileExists(p string) bool {

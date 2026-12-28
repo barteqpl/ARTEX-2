@@ -284,12 +284,26 @@ hold **execution-capable tools**. It is enforced in the server, not in the UI:
 | C8 | `/var/run/docker.sock` exists in the container and accepts a connection | warning; `degraded` if the probe could not run | remove the Docker socket mount |
 | C9 | the cloud metadata address `169.254.169.254:80` is reachable | warning; `degraded` if the probe could not run | block that address for containers in the host firewall |
 | C10 | tool processes are still running after the kill at start, or a cleanup of tool processes failed | `degraded`; cleared automatically once none are left | the server kills again every few seconds while no session needs tools. If it persists, restart the container |
-| C11 | `fs.protected_hardlinks` or `fs.protected_symlinks` is not `1` on the host, or cannot be read. In an unprivileged LXD container root may not read them either (`EACCES`); the server then tries both protections, and C11 appears only when one does not work | `degraded` | on the host: `sudo sysctl -w fs.protected_hardlinks=1 fs.protected_symlinks=1`, and persist both in `/etc/sysctl.d/`. Most distributions already set them |
+| C11 | `fs.protected_hardlinks` or `fs.protected_symlinks` is not `1` on the host (`is not enabled on the host`), or could be neither read nor proved (`could not be verified: ...`), see below | `degraded` | on the host: `sudo sysctl -w fs.protected_hardlinks=1 fs.protected_symlinks=1`, and persist both in `/etc/sysctl.d/`. Most distributions already set them |
 | C12 | only when `ARTEX_SIGNAL_API` is set. The Signal service socket is absent or not a socket (`not verified: socket absent`); the tool user can connect to it (`tool user can connect to <path>`); the tool user can list the directory that holds it (`tool user can list <dir>, which holds <path>`); or the probe proved nothing (`... could not be verified`; this includes a socket file that refuses the connection because nothing listens on it) | `degraded` | "socket absent" at start: the service had not opened its socket yet; it clears at the next C12 re-run once the socket exists (every 15 seconds for about an hour, see below). Any other C12: follow the incident runbook, [Incident: isolation check C12 appeared](../example-deployment/README.md#incident-isolation-check-c12-appeared). Mount the socket volume only under `/run/artex-private`, as `docker-compose.signal.yml` does |
 
 C7-C9 are warnings when their probe ran and connected; the status stays `enforced` and the UI shows the yellow notice.
 When a probe cannot run (`python3`, `timeout` or `bash` missing) or gives no answer, the check degrades: it proved
 nothing.
+
+**C11 in detail.** The value of a setting decides whenever the server can read it. In a user namespace (an unprivileged LXD
+container) the two files belong to the host's root, and a kernel that gives them mode 0600 answers `EACCES` even to
+the container's root. Only then (`EACCES`, and an owner that is not the container's root) the server tries the protections
+themselves, in a new directory under `<data>/tasks`, with the tool user's part done by a tool shell, for at most 45 seconds:
+
+| Protection | Must succeed first | Must then be refused |
+|---|---|---|
+| hard links | the tool user links a file of root with mode 0666 | the same for a file with mode 0600, with `EPERM` |
+| symbolic links | root reads through a link of the tool user in a world-writable directory of root | the same after the sticky bit is set on the directory, with `EACCES` |
+
+The two attempts differ only in the mode that the protection looks at. Each protection is judged on its own. Any other
+read error, a first attempt that fails, another error code, a timeout or no answer is `could not be verified` and keeps
+the status `degraded`. Nothing else in the matrix changes: `enforced` needs a proof of both.
 
 **C12 in detail.** The server (root) first looks at the path from `ARTEX_SIGNAL_API`; when no socket is there, C12 is
 `not verified: socket absent` and no tool shell runs. Otherwise a tool shell tries to connect to the socket and to list
