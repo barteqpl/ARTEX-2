@@ -53,13 +53,14 @@ in `required` mode (the default) agent commands run in the worker, in `off` mode
 
 | Tool | Panel image (`Dockerfile`) | Worker image (`Dockerfile.worker`) |
 |---|---|---|
-| bash, ca-certificates, curl, dig/nslookup (`dnsutils`), git, ping, jq, netcat, nmap, python3, perl, ssh client, ps | yes | yes |
+| bash, ca-certificates, curl, dig/nslookup (`dnsutils`), git (HTTPS remotes), ping, jq, netcat, nmap, python3, perl, ps | yes | yes |
 | ripgrep, wget, vim, unzip, whois, telnet, Node.js and npm | yes | no |
 | nuclei, httpx, katana, vulnx, ffuf, dalfox (pinned release binaries), sqlmap | yes | no |
 | bbot (venv `/opt/bbot`) with its preinstalled module tools (not jadx, see below), Playwright and Chromium | yes | no |
 | `file` (libmagic) | yes | no |
 | Removed in v0.9.0m with the build toolchain: binutils (strings, objdump, readelf, nm), lsb_release; java/jadx; the C toolchain with its `-dev` packages (gcc, make, autoconf, automake, libtool, libssl-dev, libpcap0.8-dev) | no | no |
 | subfinder | no | no |
+| OpenSSH client (`ssh`, `scp`, `sftp`); curl keeps its libssh2 `sftp://`/`scp://` support | no | no |
 
 bbot's `--install-all-deps` pulls in Java (for its `jadx` module) and a C toolchain (to compile massdns, masscan and
 medusa). The panel build removes them again after the install, as the tools base `slim` variant does (#747): the
@@ -73,6 +74,11 @@ image (`docker/base/Dockerfile`).
 The worker stays minimal on purpose. A skill or prompt that names a tool from the panel column cannot run it in
 a `required`-mode task. subfinder is shipped in neither image: the only release (v2.17.0) carries known advisories
 and no fixed release exists, so it is back only after a fixed, verified version is pinned.
+Neither image ships the OpenSSH client binaries (`ssh`, `scp`, `sftp`, `ssh-keyscan`; #748): `openssh-client`
+carried a client-side CRITICAL (CVE-2026-60002) with no bookworm fix, and nothing shipped uses it. git uses HTTPS
+remotes; an `ssh://` or `git@host:` remote fails in both images. curl (and nmap) still link libssh2, so
+`curl sftp://` and `curl scp://` remain available as curl protocols. The worker build fails if a package brings
+`openssh-client` or one of those binaries back.
 
 ### Disk-pressure guard
 
