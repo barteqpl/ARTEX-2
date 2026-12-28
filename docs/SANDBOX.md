@@ -127,9 +127,13 @@ The three services are defined in `docker-compose.yml`; there is no overlay file
 The LXD container needs `security.nesting=true`. It needs neither `security.privileged` nor an extra capability; do not
 add them. Isolation check C11 has its own rule there, see [tool isolation](tool-isolation.md#checks-and-what-to-do).
 
-Checked on 2026-12-28 in one unprivileged container: host kernel 5.15.0, Debian 13, Docker 29.10.1 with `fuse-overlayfs`, the
-data directory on ZFS. Both link settings had mode 0600 and an owner outside the container there, and C11 proved both
-protections. The LXD version was not recorded. Other combinations are untested.
+Checked on 2026-12-28 in unprivileged containers. Other combinations are untested.
+
+| Host kernel | Container | Link settings | What was checked |
+|---|---|---|---|
+| 5.15.0 | LXD (version not recorded), Debian 13, Docker 29.10.1 with `fuse-overlayfs`, data on ZFS | mode 0600 | an earlier version of the C11 trial, both protections on |
+| 5.10.223 | LXD 5.0.2, Debian 12, data on ext4, no Docker | mode 0600 | the C11 trial, with each protection on and off |
+| 6.8 | LXC on Proxmox VE 8.4 | mode 0644 | the settings are read as usual, no trial |
 
 If every `docker run` ends with `invalid argument` (seen with Docker 29 on ZFS), Docker cannot mount its overlay there.
 On a new container, before ARTEX is installed, install `fuse-overlayfs`, put this in `/etc/docker/daemon.json` and restart

@@ -293,18 +293,31 @@ nothing.
 
 **C11 in detail.** The value of a setting decides whenever the server can read it. In a user namespace (an unprivileged LXD
 or LXC container) the two files belong to the host's root. Where the kernel gives them mode 0644 (seen on 6.8), they are read
-as usual. Where it gives them mode 0600 (seen on 5.15), even the container's root gets `EACCES`. Only then (`EACCES`, and an
-owner that is not the container's root) the server tries the protections themselves, in a new directory under
-`<data>/tasks`, with the tool user's part done by a tool shell, for at most 45 seconds:
+as usual. Where it gives them mode 0600 (seen on 5.10 and 5.15), even the container's root gets `EACCES`. Only then the
+server tries the protections themselves. All of this must hold for each setting, otherwise it is `could not be verified`:
 
-| Protection | Must succeed first | Must then be refused |
+- the answer is `EACCES`, not `EPERM` or another error;
+- `/proc/self/uid_map` shows that the server is not in the initial user namespace;
+- the file is a file of procfs itself, not something mounted over it;
+- its owner is the overflow id (`/proc/sys/kernel/overflowuid`), so the host's root has no id in the container;
+- its mode gives others no access, so no security module is needed to explain the answer.
+
+The trial runs once, at start, for at most 45 seconds, in a new directory of root under `<data>/tasks`, with the tool
+user's part done by a tool shell:
+
+| Protection | Must succeed | Must be refused |
 |---|---|---|
 | hard links | the tool user links a file of root with mode 0666 | the same for a file with mode 0600, with `EPERM` |
-| symbolic links | root reads through a link of the tool user in a world-writable directory of root | the same after the sticky bit is set on the directory, with `EACCES` |
+| symbolic links | root follows a link of the tool user in a world-writable directory of root; with the sticky bit set on it, root still reaches the file directly and through a link of its own | root follows the tool user's link after the sticky bit is set, with `EACCES` |
 
-The two attempts differ only in the mode that the protection looks at. Each protection is judged on its own. Any other
-read error, a first attempt that fails, another error code, a timeout or no answer is `could not be verified` and keeps
-the status `degraded`. Nothing else in the matrix changes: `enforced` needs a proof of both.
+Each protection is judged on its own. A control that fails, another error code, a timeout, no answer or a directory that
+cannot be removed is `could not be verified` and keeps the status `degraded`. While C10 reports tool processes from before
+the start, nothing is tried, because such a process could give the answers. C11 then stays until the next restart, also after
+C10 clears.
+
+When a trial stood in for a setting, the status can be `enforced`, and C11 stays visible as a warning on the status page and
+in the log: `... verified by a trial at the start, because only root of the host can read the setting`. Nothing else in the
+matrix changes.
 
 **C12 in detail.** The server (root) first looks at the path from `ARTEX_SIGNAL_API`; when no socket is there, C12 is
 `not verified: socket absent` and no tool shell runs. Otherwise a tool shell tries to connect to the socket and to list
