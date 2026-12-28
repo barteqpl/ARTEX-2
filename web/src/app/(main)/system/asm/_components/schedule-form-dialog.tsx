@@ -141,7 +141,7 @@ export function ScheduleFormDialog({
           <h3 className="text-sm font-semibold">Scope (scope.yaml)</h3>
           <Textarea id="asm-scope" rows={10} className="font-mono text-xs" spellCheck={false} {...text("scope")} />
           <p className="text-muted-foreground text-xs">
-            Keys: seed_domains, owned_cidrs, owned_asns, exclusions (domains, cidrs, ips), custom_ports,
+            Keys: seed_domains, seed_ips, owned_cidrs, owned_asns, exclusions (domains, cidrs, ips), custom_ports,
             sensitive_paths, api_doc_paths (up to 8 absolute API description paths; omitted means the default list,
             [] disables). Exclusions win. Passive discovery only: no wordlist. The server validates the scope on save.
           </p>

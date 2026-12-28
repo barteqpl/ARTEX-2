@@ -102,7 +102,9 @@ func normalizeWorkTarget(k WorkKind, t string) (string, bool) {
 			return "", false
 		}
 		h, ip, ok := NormalizeHost(t)
-		if !ok || ip.IsValid() {
+		// A dns_resolve item may name an address: a seed address, or a baseline asset recorded
+		// by its address. Its "resolution" is the address itself (the guard does no lookup for an address).
+		if !ok || ip.IsValid() && k != WorkDNSResolve {
 			return "", false
 		}
 		return h, true
@@ -383,6 +385,10 @@ func SeedDiscovery(scope *Scope) []WorkItem {
 	}
 	for _, n := range scope.OwnedASNs {
 		add(WorkItem{Kind: WorkRDAPASN, Target: "AS" + strconv.FormatUint(uint64(n), 10)})
+	}
+	// A seed address is recorded by its address, at the depth of a seed domain's resolution.
+	for _, a := range scope.SeedIPs {
+		add(WorkItem{Kind: WorkDNSResolve, Target: a.String(), Depth: 1})
 	}
 	sort.Slice(out, func(i, j int) bool { return workLess(out[i], out[j]) })
 	return out

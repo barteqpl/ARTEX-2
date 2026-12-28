@@ -116,7 +116,13 @@ func asmDiscoveryInScope(scope *asm.Scope) func(string) bool {
 			return a.IsGlobalUnicast() && !a.IsPrivate() && scope.IsOwnedAddr(a) && !scope.IsExcludedAddr(a)
 		}
 		h, ip, ok := asm.NormalizeHost(target)
-		return ok && !ip.IsValid() && scope.IsUnderSeed(h) && !scope.IsExcludedName(h)
+		if ok && ip.IsValid() {
+			// A bare address (a seed_ips item, or a baseline asset recorded by its address) is in
+			// scope on the same terms as the address of an "ip:port" target.
+			a := ip.Unmap()
+			return a.IsGlobalUnicast() && !a.IsPrivate() && scope.IsOwnedAddr(a) && !scope.IsExcludedAddr(a)
+		}
+		return ok && scope.IsUnderSeed(h) && !scope.IsExcludedName(h)
 	}
 }
 
