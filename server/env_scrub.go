@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"net"
 	"os"
 	"strings"
 
@@ -60,6 +62,12 @@ func WithControlPlane(listenAddr, recordingProxyAddr string) Option {
 // without this option the endpoints are not captured and WebFetch refuses every fetch.
 func WithDatabaseEndpoints(eps []agent.DBEndpoint) Option {
 	return func(s *Server) { s.dbEndpoints, s.dbCaptured = eps, true }
+}
+
+// WithEgressUpstream sends the active ASM probes through dial (sandbox.NewUpstreamDialer). There is no fallback to a
+// direct connection.
+func WithEgressUpstream(dial func(ctx context.Context, network, addr string) (net.Conn, error)) Option {
+	return func(s *Server) { s.asmDial = dial }
 }
 
 // WithEnvLLM hands the server the provider config main read from the environment once, before the

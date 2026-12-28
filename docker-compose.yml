@@ -104,7 +104,8 @@ services:
       # rate limits, filtered-host probe 16). See .env.example.
       ARTEX_ASM_PARALLEL_SCANS: ${ARTEX_ASM_PARALLEL_SCANS:-}
       ARTEX_ASM_FILTERED_PROBE: ${ARTEX_ASM_FILTERED_PROBE:-}
-      ARTEX_EGRESS_UPSTREAM: ${ARTEX_EGRESS_UPSTREAM:-} # ASM probes
+      # SOCKS5 proxy of the active ASM probes for public targets; see docs/SANDBOX.md, "Egress upstream".
+      ARTEX_EGRESS_UPSTREAM: ${ARTEX_EGRESS_UPSTREAM:-}
       # Detection validation backend (issue 90), off unless ARTEX_DETECT_VALIDATION=1 and the four credential
       # values (or ARTEX_DETECT_CREDENTIALS_FILE) are set. Read once at startup and removed from the environment.
       # See docs/detection-validation.md.

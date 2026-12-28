@@ -46,7 +46,7 @@ func main() {
 			log.Fatalf("[egress-proxy] invalid %s: %v", sandbox.EnvEgressUpstream, err)
 		}
 		policy.Dialer = dial
-		log.Printf("[egress-proxy] public targets via upstream socks5 %s", where)
+		log.Printf("[egress-proxy] public targets via upstream socks5 %s, private ones in scope directly", where)
 	}
 	proxy := sandbox.NewEgressProxy(policy)
 
