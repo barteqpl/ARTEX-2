@@ -4,6 +4,27 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: a database restored from a 0.9.0m dump no longer reports schema drift (Refs #393, #559)
+
+- The startup drift report compared the text of `pg_get_constraintdef`. The CHECK of migration `5024` deparses as
+  `((a AND b) AND c)` after the migration and as `(a AND b AND c)` after `pg_dump` and a restore, so every restored
+  database logged `drift: 1 difference ... changed constraint asm_api_response_declarations.asm_api_response_declarations_description_check`
+  (upgrade gate scenario D, check D7b). The catalog now drops the parentheses of an AND chain nested in another AND
+  chain before it hashes a constraint (`db/catalog/normalize.go`); nothing else is normalized, and a definition the
+  normalization does not fully understand is hashed unchanged. The reference catalog is regenerated: three
+  constraint lines change (`asm_api_response_declarations_description_check`, `asm_api_operation_claim_changes_added_check`,
+  `asm_run_coverage_attempts_check`), no migration changes.
+- New test `TestUpgradeDumpAndRestoreIntoAFreshDatabaseHasNoDrift`: migrate, `pg_dump`, restore with `psql` into a
+  fresh database, start, require `drift: none`. The upgrade gate minimum is 263.
+
+### Fixed: bbot's legba module can run in the panel image (Closes #691)
+
+- The root `Dockerfile` leaves the `legba` binary in bbot's temp directory no longer. Like `docker/base/Dockerfile`,
+  it moves it into `/opt/bbot-home/.bbot/tools/legba`, links it into `/usr/local/bin` and into the tool home, and
+  checks it against a pinned per-architecture sha256 and its exact version (1.1.1). Before, `command -v legba`
+  failed for the tool user, so the bbot-recon skill's `legba` module (scans run with `--no-deps`) could not start.
+- The build checks as uid 30002 that `legba` is found on PATH and through the tool home's link.
+
 ### Security: the Sigma compiler requires tool isolation `enforced` (Refs #556)
 
 - Owner decision of 2026-12-26 on #556. With `ARTEX_DETECT_SIGMA_COMPILER` set, the server refuses every compile
@@ -55,6 +76,20 @@ All notable changes to this project are documented in this file. The format is b
 - Refusals at connection time and on redirect hops are now typed (`*agent.TargetError`, `errors.Is(err, agent.ErrPolicyRefused)`) and reach WebFetch and the http tool as their code instead of `request failed: other`: `TARGET_SANDBOX_MISMATCH` when the sandbox pinned a name to an address the target policy did not check for that name, `SANDBOX_EGRESS_DENIED` when the task's sandbox scope refuses a connection or redirect hop (fixed reason, no host or address), and the existing `TARGET_*` codes for the target policy and the control-plane denylist. Each redirect hop is decided by both layers for its own name; an approval for one name never authorises another.
 - WebFetch now runs the sandbox scope check on every redirect hop's URL as the http tool does. Through a WebFetch or environment proxy the sandbox dialer only sees the proxy, so a redirect hop outside the task scope used to be fetched through the proxy with the target policy's approval alone. The initial-URL sandbox refusal of both tools is now `SANDBOX_EGRESS_DENIED` with a fixed reason too (it used to forward the sandbox's text, which can name resolved addresses).
 
+### Fixed: ASM no longer reports a TLS value the run did not observe as a certificate change (Refs #654)
+
+- In a partial run or a run with a coverage version, a baseline TLS value that the current run lacks is now carried into
+  `assets.json` and produces no `certificate_changes` entry. This covers the whole `tls` (TLS probe not run, failed,
+  timed out, interrupted) or a single empty `fingerprint`, `issuer` or `not_after`. It used to produce false `X -> ""`
+  entries, then `"" -> X` entries on the next run that observed the same certificate. With a coverage version the
+  carried value is listed in `changes.json` `unverified` with the new kind `tls`, reason `not_capable` (ADR 0022 C1: no
+  check can establish a TLS value absent). A different certificate that the run observed is still a change. A legacy
+  complete run keeps the legacy rule. A legacy partial run, such as a salvaged interrupted run, now carries the value too.
+- The carry ends only when the asset is removed, or when, in a run with a coverage version, a qualifying `port_scan`
+  closed every port of the asset and the run observed no other port (owner decision Q2 on #654). The closure is listed
+  in `closed_ports`, with no certificate change to an empty value. ADR 0022 section 2.4 records this narrow TLS-only
+  exception.
+
 ### Security: a host delete on Windows no longer selects a store directory through a path alias (Refs #558)
 
 - Host deletes map each host to a legacy directory under `<data>/traffic` and move it away:
@@ -82,6 +117,58 @@ All notable changes to this project are documented in this file. The format is b
 - The job is meant to become a required check: it has no paths filter, keeps `retries: 0`, and a report gate
   (`web/e2e-real/check-report.mjs`) fails it when a browser ran no tests or fewer than 25, or any test was skipped,
   flaky or failed. The Playwright report and traces are uploaded on failure.
+
+### Changed: a release publishes nothing unless the security audit of its commit passes (Refs #555)
+
+- Owner decision on #555 (option B): `release.yml` calls `security-audit.yml` (now also `workflow_call`) for the
+  commit it publishes, with the release tag as `release_candidate`. `release`, `ghcr`, `sandbox-images`,
+  `ghcr-signal` and `docker` all need it, so a failed, cancelled or skipped audit, a scanner error included, stops
+  every publication. The build jobs (`frontend`, `binaries`, `signal-test`) still run in parallel with it.
+- `scripts/security-audit.sh python` reads `ARTEX_AUDIT_CANDIDATE` (allowed in CI): an exception recorded for another
+  release lapses; one recorded for the candidate before its tag exists is checked as if the tag were on HEAD; an
+  existing candidate tag must point to the audited commit; a malformed candidate is a scanner error. It never keeps
+  an exception recorded for another release alive. `security-audit.yml` takes the same input on `workflow_dispatch`.
+- Option A: `docs/RELEASE-SIGNING.md` gains a pre-tag checklist item: the audit must be green on the exact release
+  candidate before the tag is created.
+
+### Added: weekly Go, npm and Python security audit workflow, restrained Dependabot (Refs #555, #528)
+
+- Failure policy (owner decision of 2026-12-25 on #555): any govulncheck finding fails; any npm advisory fails; a
+  Python advisory fails unless an owner-approved, unexpired exception covers it; Go modules that are only in the
+  module graph are a warning with evidence; a scanner that fails to run is never a clean result.
+- `.github/workflows/security-audit.yml` runs weekly (Monday 04:23 UTC), on demand, on `v*m` release tags, and on pull
+  requests that change
+  `go.mod`/`go.sum`, either npm lockfile, a Python manifest or exception file (`scripts/detect/requirements*.txt`,
+  `scripts/detect/osv-scanner.toml`, and under `docker/` any `requirements*.txt`, `*.lock` or `osv-scanner.toml`,
+  including `docker/python-libs/osv-scanner.toml`) or the audit files themselves. Permissions
+  are `contents: read` only, actions are pinned by SHA, scanners are pinned by version (govulncheck v1.11.0,
+  osv-scanner v2.8.1, both installed with `go install`, so the Go checksum database verifies them), and no secret is used.
+  There is one job per ecosystem (`audit-go`, `audit-npm`, `audit-python`). Nothing from the manifests is installed,
+  upgraded or dismissed.
+- `scripts/security-audit.sh go|npm|python` holds the logic, so a local run does exactly what CI does. Exit 0 means no
+  findings, 1 means findings, 2 means a scanner error. A failed or silent scanner is never reported as clean.
+  - **Go:** govulncheck on `./...`, with each finding shown as called, imported or required. osv-scanner then checks
+    `go list -m all` for modules that are only in the module graph. Those findings are a warning, not a failure (see
+    #553), listed with `go mod why -m` for each module as evidence that it is not built.
+  - **npm:** `npm audit --package-lock-only` for `web/` and `skills/api-recon/scripts/`, run both with and without
+    `--omit=dev`, so findings are split into runtime and dev/build.
+  - **Python:** osv-scanner on each hash-pinned Python manifest listed in the script: the Sigma compiler
+    requirements (required), and `docker/python-libs/requirements.txt` (optional until it is on main; the summary
+    says NOT SCANNED while it is absent).
+- `scripts/detect/osv-scanner.toml` holds only exceptions the owner has explicitly approved. The single entry is
+  diskcache GHSA-w8v5-vhqr-4h9v (Dependabot alert 137, #556), a short-lived exception approved on 2026-12-25 that
+  expires on 2027-01-24 or at the first release after v0.8.9m, whichever comes first. The script checks every entry:
+  an approval line with date and release, a UTC `effectiveUntil` at most 30 days after the approval, no other kind of
+  ignore rule (otherwise exit 2). Once the date passes or any `v*m` tag other than the recorded release or one of its
+  ancestors exists, the exception is not applied and the job fails, so it is never renewed silently. Every tag in the
+  clone counts, not only those reachable from HEAD, so a release tagged outside main also lapses it in the weekly run.
+  A shallow clone, a clone without `v*m` tags or a recorded release tag missing from the clone is a scanner error
+  (exit 2). The summary lists it.
+- `.github/dependabot.yml`: gomod (`/`) and npm (`/web`, `/skills/api-recon/scripts`) weekly with at most 3 open PRs,
+  github-actions and docker (`/`, `/docker/base`, `/docker/signal`) monthly with at most 2; minor and patch updates
+  grouped per ecosystem, security updates grouped for Go and npm. pip (`/scripts/detect`) gets security updates only
+  (`open-pull-requests-limit: 0`), since the owner picks the Sigma compiler versions in the lab. No auto-merge.
+- `scripts/security-audit.sh` was added to the shellcheck step of `ci.yml`.
 
 ### Changed: ASM `assets.json` and `changes.json` are written from the durable model (#386, Refs #393)
 
