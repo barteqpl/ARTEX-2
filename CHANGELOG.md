@@ -4,6 +4,72 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: a database restored from a 0.9.0m dump no longer reports schema drift (Refs #393, #559)
+
+- The startup drift report compared the text of `pg_get_constraintdef`. The CHECK of migration `5024` deparses as
+  `((a AND b) AND c)` after the migration and as `(a AND b AND c)` after `pg_dump` and a restore, so every restored
+  database logged `drift: 1 difference ... changed constraint asm_api_response_declarations.asm_api_response_declarations_description_check`
+  (upgrade gate scenario D, check D7b). The catalog now drops the parentheses of an AND chain nested in another AND
+  chain before it hashes a constraint (`db/catalog/normalize.go`); nothing else is normalized, and a definition the
+  normalization does not fully understand is hashed unchanged. The reference catalog is regenerated: three
+  constraint lines change (`asm_api_response_declarations_description_check`, `asm_api_operation_claim_changes_added_check`,
+  `asm_run_coverage_attempts_check`), no migration changes.
+- New test `TestUpgradeDumpAndRestoreIntoAFreshDatabaseHasNoDrift`: migrate, `pg_dump`, restore with `psql` into a
+  fresh database, start, require `drift: none`. The upgrade gate minimum is 263.
+
+### Fixed: bbot's legba module can run in the panel image (Closes #691)
+
+- The root `Dockerfile` leaves the `legba` binary in bbot's temp directory no longer. Like `docker/base/Dockerfile`,
+  it moves it into `/opt/bbot-home/.bbot/tools/legba`, links it into `/usr/local/bin` and into the tool home, and
+  checks it against a pinned per-architecture sha256 and its exact version (1.1.1). Before, `command -v legba`
+  failed for the tool user, so the bbot-recon skill's `legba` module (scans run with `--no-deps`) could not start.
+- The build checks as uid 30002 that `legba` is found on PATH and through the tool home's link.
+
+### Security: the Sigma compiler requires tool isolation `enforced` (Refs #556)
+
+- Owner decision of 2026-12-26 on #556. With `ARTEX_DETECT_SIGMA_COMPILER` set, the server refuses every compile
+  request while tool isolation is not `enforced`, and checks again before each one. It returns
+  `CompilerRefusedError`, the rule stays `unvalidated`, and the compiler never runs as a fallback.
+- At startup the server also checks that lower-trust processes (the tool user, group or others) cannot modify any of
+  these. If they can, the compiler is refused until the next start:
+  - the compiler executable and the target of its symbolic links;
+  - its venv (every entry);
+  - the server user's home and the pySigma cache below it;
+  - the script and mapping files named in `ARTEX_DETECT_SIGMA_ARGS`, with their symbolic link targets;
+  - every entry of the directory of each file named there (the script's directory among them, which Python puts first
+    on `sys.path`), whatever the argument order, and every entry of a script directory given as the script
+    (`__main__.py`);
+  - every directory above each of them.
+- The server log records the compiler's exit code and what it means (`3`: prohibited import refused), and each
+  refused compile request with its reason. The compiler's message is never logged.
+- A refusal is logged at startup. `GET /api/detection/status` shows it as `validation.sigma_compiler_refused`, with
+  no path. Details: `docs/detection-validation.md`.
+
+### Security: runtime import block in the Sigma compiler script, defense in depth (Refs #556)
+
+- `scripts/detect/sigma_to_kql.py` installs a `sys.meta_path` import block before it imports pySigma. It refuses
+  `diskcache`, `sigma.data.mitre_*` and `sigma.validators`, the same set the `sigma-compiler` test guard checks plus the
+  validators package that leads to it. An attempt, even one that library code catches, or a prohibited module already
+  loaded ends the run with exit 3, `prohibited import refused: <module>` on stderr and no query. The server reports it
+  as a compiler failure, never as a rule error.
+- **Defense in depth, not remediation** of GHSA-w8v5-vhqr-4h9v / CVE-2025-69872: diskcache 5.6.3 stays installed in the
+  operator's compiler venv under the v0.9.0m-only exception (owner decision of 2026-12-25 on #556). Normal Sigma-to-KQL
+  output, the empty environment, the disabled socket and the resource limits are unchanged.
+- Three new `TestSigmaScript*` tests (explicit refusal of each module, fail-closed during compilation including a
+  swallowed `ImportError`, isolation unchanged on a MITRE-tagged rule). `scripts/sigma-compiler-gate.sh` now expects at
+  least 10.
+
+### Changed: the Sigma compiler's diskcache guard hooks imports and covers every mapped log source (Refs #551, #528)
+
+- `TestSigmaScriptNeverLoadsDiskcache` now compiles one benign rule with valid MITRE ATT&CK tags for each of the five
+  log sources of `scripts/detect/mapping.default.json`. A `sys.meta_path` hook refuses and records any attempt to
+  import `diskcache` or `sigma.data.mitre*`, and the modules loaded at exit are still checked. The new
+  `TestSigmaScriptImportGuardCatchesAForbiddenImport` is the positive control: a script that attempts both imports
+  must be caught, and neither module may end up loaded. Both run in the required `sigma-compiler` CI job, which now
+  expects 7 passing tests. No compiler, mapping or dependency change.
+- `docs/detection-validation.md` no longer says CI skips the real compiler tests, and gives the local reproduction
+  command (`scripts/sigma-compiler-gate.sh [VENV_DIR]`).
+
 ### Security: task archives are administrator-only and audited; no agent tools without verified isolation (Closes #673)
 
 - **Before this fix:** `GET /api/task-archives[/{id}]`, `POST /api/task-archives/{id}/restore`, `DELETE /api/task-archives/{id}` and their batch routes were `any`-class. Any signed-in analyst could list every account's archives, read their metadata, and queue a restore or delete of an archive another account created. With tool isolation not active, an analyst could also drive an agent's `Bash` to read, change or delete every archive package. This was verified with synthetic fixtures.
