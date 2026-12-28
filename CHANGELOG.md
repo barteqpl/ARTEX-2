@@ -4,6 +4,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+
 ### Removed: Java, jadx and the build-only packages from the panel image (Refs #747, Refs #559)
 
 - bbot's `--install-all-deps` installs Java (for its `jadx` module) and a C toolchain with `-dev` packages (to compile
@@ -63,6 +64,40 @@ All notable changes to this project are documented in this file. The format is b
   failed for the tool user, so the bbot-recon skill's `legba` module (scans run with `--no-deps`) could not start.
 - The build checks as uid 30002 that `legba` is found on PATH and through the tool home's link.
 
+### Security: the Sigma compiler requires tool isolation `enforced` (Refs #556)
+
+- Owner decision of 2026-12-26 on #556. With `ARTEX_DETECT_SIGMA_COMPILER` set, the server refuses every compile
+  request while tool isolation is not `enforced`, and checks again before each one. It returns
+  `CompilerRefusedError`, the rule stays `unvalidated`, and the compiler never runs as a fallback.
+- At startup the server also checks that lower-trust processes (the tool user, group or others) cannot modify any of
+  these. If they can, the compiler is refused until the next start:
+  - the compiler executable and the target of its symbolic links;
+  - its venv (every entry);
+  - the server user's home and the pySigma cache below it;
+  - the script and mapping files named in `ARTEX_DETECT_SIGMA_ARGS`, with their symbolic link targets;
+  - every entry of the directory of each file named there (the script's directory among them, which Python puts first
+    on `sys.path`), whatever the argument order, and every entry of a script directory given as the script
+    (`__main__.py`);
+  - every directory above each of them.
+- The server log records the compiler's exit code and what it means (`3`: prohibited import refused), and each
+  refused compile request with its reason. The compiler's message is never logged.
+- A refusal is logged at startup. `GET /api/detection/status` shows it as `validation.sigma_compiler_refused`, with
+  no path. Details: `docs/detection-validation.md`.
+
+### Security: runtime import block in the Sigma compiler script, defense in depth (Refs #556)
+
+- `scripts/detect/sigma_to_kql.py` installs a `sys.meta_path` import block before it imports pySigma. It refuses
+  `diskcache`, `sigma.data.mitre_*` and `sigma.validators`, the same set the `sigma-compiler` test guard checks plus the
+  validators package that leads to it. An attempt, even one that library code catches, or a prohibited module already
+  loaded ends the run with exit 3, `prohibited import refused: <module>` on stderr and no query. The server reports it
+  as a compiler failure, never as a rule error.
+- **Defense in depth, not remediation** of GHSA-w8v5-vhqr-4h9v / CVE-2025-69872: diskcache 5.6.3 stays installed in the
+  operator's compiler venv under the v0.9.0m-only exception (owner decision of 2026-12-25 on #556). Normal Sigma-to-KQL
+  output, the empty environment, the disabled socket and the resource limits are unchanged.
+- Three new `TestSigmaScript*` tests (explicit refusal of each module, fail-closed during compilation including a
+  swallowed `ImportError`, isolation unchanged on a MITRE-tagged rule). `scripts/sigma-compiler-gate.sh` now expects at
+  least 10.
+
 ### Changed: the Sigma compiler's diskcache guard hooks imports and covers every mapped log source (Refs #551, #528)
 
 - `TestSigmaScriptNeverLoadsDiskcache` now compiles one benign rule with valid MITRE ATT&CK tags for each of the five
@@ -73,6 +108,26 @@ All notable changes to this project are documented in this file. The format is b
   expects 7 passing tests. No compiler, mapping or dependency change.
 - `docs/detection-validation.md` no longer says CI skips the real compiler tests, and gives the local reproduction
   command (`scripts/sigma-compiler-gate.sh [VENV_DIR]`).
+
+### Security: task archives are administrator-only and audited; no agent tools without verified isolation (Closes #673)
+
+- **Before this fix:** `GET /api/task-archives[/{id}]`, `POST /api/task-archives/{id}/restore`, `DELETE /api/task-archives/{id}` and their batch routes were `any`-class. Any signed-in analyst could list every account's archives, read their metadata, and queue a restore or delete of an archive another account created. With tool isolation not active, an analyst could also drive an agent's `Bash` to read, change or delete every archive package. This was verified with synthetic fixtures.
+- **Archive routes (owner decisions Q1, Q2):** the six routes above and archive creation, `POST /api/tasks/{id}/archive` and `POST /api/tasks/archive/batch`, are `admin`-class (`server/testdata/route_classes.txt`); an analyst gets `403 forbidden_role`. Tasks are shared, so archiving one removes it from every account's live list: a privileged state transition. This supersedes #77 AC10 ("archive and restore for both roles"). Tasks have no owner, so there is no per-user archive scope to grant instead.
+- **Audit (Q4):**
+  - A refused call is logged as `[authz] denied route=... path=... user=... uid=... role=... remote=...` (a refused batch is one line).
+  - Every creation, list, read, restore and delete by the administrator is logged as `[task-archive] action=create|list|get|restore|delete archive=... task=... operator=... uid=... remote=... result=...`, one line per batch item. A list names the archive and task ids it returned. No line carries archive contents, package paths, search strings or credentials; user-controlled fields cannot forge another field (Unicode spaces and format characters are neutralised).
+- **Fail-closed without verified isolation (Q5, final matrix of 2026-12-26).** One check, `sandbox.Authorize`, decides who may hold execution-capable tools (`docs/tool-isolation.md`, "Deployment modes"):
+  - `enforced`: everyone, under the usual RBAC. Any other status (`degraded`, `unavailable`, `disabled`, never activated, unknown): nobody, except sessions an **administrator** started while the operator set **`ARTEX_INSECURE_ADMIN_LAB=1`** (exactly `1`): a trusted single-administrator lab, reported in the start-up log, the session trace, `/api/stats` and the banner as **not a secure multi-user deployment**. The LAB mode never overrides RBAC, network or tool policy.
+  - Analysts and automatic work with no initiator (resumed task workers, planner rounds, intents, retests, scheduled turns, start-up MCP discovery) get no tools unless isolation is enforced.
+  - The check runs at session creation and before every tool call (a status that drops at run time takes the tools away and ends the tool processes), at every stdio MCP spawn and in `POST /api/tools/custom/test`.
+  - While the status is not `enforced`, analysts are **read-only**: every `any`-class write answers `403 isolation_not_enforced` and is audited (only the password change is exempt).
+  - `ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION` is deprecated (warning at start; removal in #689).
+  - The finding detector and ASM keep their previous behaviour while an owner question on #673 is pending.
+  - `/api/stats` `tool_isolation` gains `deployment`, `multi_user_supported` and `lab_mode`. `/api/health` stays silent about isolation.
+  - A rootless isolation fix needs a change of architecture and is deferred.
+- **Upgrade note:** binary and non-root installs, `ARTEX_TOOL_ISOLATION=off` and hosts whose status is `degraded`, which ran agents with a warning, now refuse execution-capable tools until isolation is enforced or, for an administrator's own sessions only, `ARTEX_INSECURE_ADMIN_LAB=1` is set. A refused worker intent becomes `blocked` (rerun it afterwards); nothing retries in a loop.
+- **Unchanged:** no route streams an archive package. A source test pins that only the archive routes and worker call the archive store, so no agent tool reaches archives through the API.
+- **Web:** the Tasks page shows the Archived tab, the row Archive action and the batch Archive button to the administrator only. The mock mirrors the admin class and the new modes (`?isolation=lab`).
 
 ### Fixed: sandbox-required WebFetch and http tool reach in-scope domain targets again (Refs #658)
 
