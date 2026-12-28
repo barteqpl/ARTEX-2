@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Removed: Java, jadx and the build-only packages from the panel image (Refs #747, Refs #559)
+
+- bbot's `--install-all-deps` installs Java (for its `jadx` module) and a C toolchain with `-dev` packages (to compile
+  massdns, masscan and medusa), plus `python3-apt` for Ansible. The panel `Dockerfile` now removes them after the
+  install, as the tools base `slim` target already does: every library the tools load is kept (`check-tools.sh
+  scan-libs`, plus `libpcap0.8` and `libssl3`), then `default-jre*`, `openjdk-17-jre*`, `java-common`, `gcc`, `make`,
+  `autoconf`, `automake`, `libtool`, `libssl-dev`, `libpcap0.8-dev`, `manpages-dev` and `python3-apt` are purged with
+  their unused dependencies (156 packages in a local build, among them `linux-libc-dev`, `libc6-dev` and the
+  `libgd3`/`libavif15`/`libheif1`/`libaom3` chain). The list is in `/usr/share/artex/panel-removed-packages.txt`.
+  Playwright's `--with-deps` step installs 34 of them again for Xvfb (Mesa, LLVM, X libraries), so the image goes from
+  422 to 300 packages.
+  jadx is removed. bbot's core-dependency marker is copied to the tool home, so bbot does not look for the build tools
+  at start. The build fails if Java, gcc, make, `linux-libc-dev`, `libc6-dev`, `libaom3` or `python3-apt` are present
+  after the purge or come back with Playwright's system dependencies.
+- Consequence: bbot's `jadx` module has no binary in the panel image (APK decompiling). Java, jadx and the toolchain are
+  in the `full` variant of the tools base image. `dnsutils` and `vim` stay (owner decisions on #747). The compiled
+  tools (masscan, massdns, medusa) stay and run. Debian's Python 3.11 goes with `python3-apt`; `python3` on PATH is the
+  image's Python 3.12.
+- Owner decisions of 2026-12-27 on #747, items 2 and 4. Tool profiles: `docs/SANDBOX.md`.
+
 ### Fixed: a database restored from a 0.9.0m dump no longer reports schema drift (Refs #393, #559)
 
 - The startup drift report compared the text of `pg_get_constraintdef`. The CHECK of migration `5024` deparses as
