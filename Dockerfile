@@ -225,7 +225,21 @@ ARG ANSIBLE_COLLECTION_FILES=876
 # themselves to be writable, so they are real directories) and a copy of bbot's setup state;
 # scans, cache and config stay in the tool home. Scans run with --no-deps (the bbot-recon
 # skill does too): the dependency state is keyed by host name and cannot match at run time.
-RUN set -eux; \
+# Java, jadx and the build-only packages (owner decisions on #747 of 2026-12-27, items 2 and 4), the same way the
+# tools base `slim` target does it (docker/base/Dockerfile): bbot's installer pulls in Java (for its jadx module) and a
+# C toolchain with -dev packages (to compile massdns, masscan and medusa, and for its core dependencies), plus
+# python3-apt for Ansible. The compiled tools stay. Every library of every ELF file under the tool trees is marked
+# manual first (check-tools.sh scan-libs), plus libpcap0.8 (masscan opens it with dlopen, so ldd does not list it) and
+# libssl3, and `file` with libmagic1 (a general-purpose command, kept on purpose); then those packages are purged with their now unused dependencies (among them linux-libc-dev, libc6-dev and
+# the libgd3/libavif/libheif/libaom3 chain that libc-devtools recommends), and the removed names are written to
+# /usr/share/artex/panel-removed-packages.txt. binutils (strings, objdump, readelf, nm) and lsb_release go with the
+# toolchain. The build fails if `file` is gone, if libpcap0.8 is not installed or if masscan cannot load it (masscan
+# --iflist exits 0 even then, so its output is checked for the loopback interface). jadx is removed: it needs Java. Java, jadx and the toolchain stay
+# available in the tools base `full` variant. bbot looks for its build tools at every start, even with --no-deps, and
+# tries to install them when they are missing; a marker file named by a hash of its core dependency list, in its cache
+# directory, makes it skip that. The installer wrote the marker in the shared tree; a copy goes to the tool home.
+RUN --mount=type=bind,source=docker/base/check-tools.sh,target=/mnt/check-tools.sh \
+    set -eux; \
     export HOME=/opt/bbot-home; \
     mkdir -p /opt/bbot-home; \
     python -m venv /opt/bbot; \
@@ -282,6 +296,44 @@ RUN set -eux; \
     rm -rf /opt/bbot-home/.bbot/temp/legba-*; \
     ln -s /opt/bbot-home/.bbot/tools/legba /usr/local/bin/legba; \
     [ "$(legba --version)" = "legba ${LEGBA_VERSION}" ]; \
+    # Java, jadx and the build-only packages (#747, see above).
+    bh=/opt/bbot-home/.bbot; \
+    [ -d "$bh/tools/jadx" ]; rm -rf "$bh/tools/jadx"; [ ! -e "$bh/tools/jadx" ]; \
+    bash /mnt/check-tools.sh scan-libs >/tmp/scan-libs.out 2>/tmp/scan-libs.err; \
+    cat /tmp/scan-libs.err; \
+    if grep -E '^(MISSING|UNPARSED)' /tmp/scan-libs.out; then exit 1; fi; \
+    keep="libpcap0.8 libssl3 file libmagic1"; \
+    for lib in $(sed -n 's/^LIB //p' /tmp/scan-libs.out | sort -u); do \
+      case "$lib" in /lib/*|/usr/lib/*|/lib64/*) ;; *) continue ;; esac; \
+      pkg=$(dpkg -S "$lib" 2>/dev/null || dpkg -S "$(readlink -f "$lib")" 2>/dev/null || dpkg -S "/usr$lib" 2>/dev/null) \
+        || { echo "no package owns $lib"; exit 1; }; \
+      keep="$keep $(printf '%s\n' "$pkg" | sed 's/: .*//; s/:amd64//g; s/:arm64//g; s/, / /g')"; \
+    done; \
+    keep=$(printf '%s\n' $keep | sort -u); \
+    purge=; \
+    for p in default-jre default-jre-headless openjdk-17-jre openjdk-17-jre-headless java-common \
+             gcc make autoconf automake libtool libssl-dev libpcap0.8-dev manpages-dev python3-apt; do \
+      if dpkg -s "$p" >/dev/null 2>&1; then purge="$purge $p"; fi; \
+    done; \
+    [ -n "$purge" ]; \
+    mkdir -p /usr/share/artex; \
+    apt-mark manual $keep >/dev/null; \
+    dpkg-query -W -f='${Package}\n' | sort >/tmp/pkgs-before-purge; \
+    apt-get purge -y --auto-remove $purge; \
+    dpkg-query -W -f='${Package}\n' | sort >/tmp/pkgs-after-purge; \
+    comm -23 /tmp/pkgs-before-purge /tmp/pkgs-after-purge >/usr/share/artex/panel-removed-packages.txt; \
+    [ -s /usr/share/artex/panel-removed-packages.txt ]; \
+    echo "removed:"; cat /usr/share/artex/panel-removed-packages.txt; \
+    if command -v java || command -v javac || command -v gcc || command -v cc || command -v make; then exit 1; fi; \
+    for p in linux-libc-dev libc6-dev libaom3 python3-apt; do if dpkg -s "$p" >/dev/null 2>&1; then echo "$p is still installed" >&2; exit 1; fi; done; \
+    file --version; \
+    dpkg -s libpcap0.8 >/dev/null; \
+    iflist=$("$bh/tools/masscan" --iflist 2>&1); printf '%s\n' "$iflist"; \
+    printf '%s\n' "$iflist" | grep -Eq '^ *[0-9]+ +lo[[:space:]]' || { echo "masscan cannot load libpcap" >&2; exit 1; }; \
+    bash /mnt/check-tools.sh scan-libs >/tmp/scan-libs.out 2>/tmp/scan-libs.err; \
+    if grep -E '^(MISSING|UNPARSED)' /tmp/scan-libs.out; then exit 1; fi; \
+    rm -f /tmp/scan-libs.out /tmp/scan-libs.err /tmp/pkgs-before-purge /tmp/pkgs-after-purge; \
+    rm -rf /var/lib/apt/lists/*; \
     bbot -c modules.gowitness.version=${GOWITNESS_VERSION} -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness >/dev/null 2>&1 || true; \
     bbot -c modules.gowitness.version=${GOWITNESS_VERSION} -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness --no-color >/tmp/bbot-dry.log 2>&1 || true; \
     ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }; \
@@ -293,6 +345,8 @@ RUN set -eux; \
     mkdir -p "$th/.bbot" "$th/.bbot/tools" "$th/.bbot/lib" "$th/.bbot/cache" "$th/.bbot/cache/depsinstaller"; \
     for e in "$bh"/tools/*; do ln -s "$e" "$th/.bbot/tools/$(basename "$e")"; done; \
     install -m 0644 "$bh/cache/depsinstaller/setup_status.json" "$th/.bbot/cache/depsinstaller/setup_status.json"; \
+    find "$bh/cache" -maxdepth 1 -type f -name '[-0-9]*' -exec install -m 0644 {} "$th/.bbot/cache/" \; ; \
+    [ -n "$(find "$th/.bbot/cache" -maxdepth 1 -type f -name '[-0-9]*')" ]; \
     chown -R -h 30002:30002 "$th"; \
     ( cd /; setpriv --reuid=30002 --regid=30002 --clear-groups --inh-caps=-all --ambient-caps=-all \
         --bounding-set=-all --no-new-privs env -i HOME="$th" PATH="$PATH" \
@@ -315,7 +369,8 @@ RUN set -eux; \
 # @playwright/cli: provides playwright-cli, verified with --help right after install.
 # Then install playwright (browser management) and preinstall chromium plus its system
 # dependencies via --with-deps, so MCP/CLI work on first start inside the container
-# without downloading browsers over the network.
+# without downloading browsers over the network. Its system dependencies must not bring back Java, the C toolchain or
+# the packages the bbot step removed for #747; the build fails if they do.
 ARG PLAYWRIGHT_MCP_VERSION=0.0.86
 ARG PLAYWRIGHT_CLI_VERSION=0.1.25
 ARG PLAYWRIGHT_VERSION=1.65.1
@@ -325,7 +380,10 @@ RUN npm install -g "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" "@playwright/cli@
     && playwright-cli --help \
     && playwright install --with-deps chromium \
     && chmod -R a+rX /opt/ms-playwright \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && if command -v java || command -v gcc || command -v make; then exit 1; fi \
+    && file --version \
+    && for p in linux-libc-dev libc6-dev libaom3 python3-apt; do if dpkg -s "$p" >/dev/null 2>&1; then echo "$p came back" >&2; exit 1; fi; done
 WORKDIR /app
 # Binary compiled from source in the build stage above.
 COPY --from=build /out/artex /app/artex
