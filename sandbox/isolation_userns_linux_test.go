@@ -33,14 +33,16 @@ func TestLinkProtectionInAUserNamespace(t *testing.T) {
 	needLinkProtection(t)
 	dir := t.TempDir()
 	procRoot, tasks := filepath.Join(dir, "proc"), filepath.Join(dir, "tasks")
-	const hostUID = 100000 // root of the namespace, seen from outside
+	// Root of the namespace, seen from outside. The range covers ToolUID and fits in the 65536 ids of an unprivileged
+	// container, so that the test also runs in one.
+	const hostUID, size = 1000, 40000
 	if err := errors.Join(os.Chmod(filepath.Dir(dir), 0o755), os.MkdirAll(filepath.Join(procRoot, "sys", "fs"), 0o755),
 		os.WriteFile(filepath.Join(procRoot, "sys", "fs", "protected_hardlinks"), []byte("1\n"), 0o600),
 		os.WriteFile(filepath.Join(procRoot, "sys", "fs", "protected_symlinks"), []byte("1\n"), 0o600),
 		os.Mkdir(tasks, 0o711), os.Chown(tasks, hostUID, hostUID)); err != nil {
 		t.Fatal(err)
 	}
-	ids := []syscall.SysProcIDMap{{ContainerID: 0, HostID: hostUID, Size: 65536}}
+	ids := []syscall.SysProcIDMap{{ContainerID: 0, HostID: hostUID, Size: size}}
 	cmd := exec.Command("/proc/self/exe", "-test.run=^TestLinkProtectionInAUserNamespace$", "-test.v")
 	cmd.Env = append(os.Environ(), envUserns+"="+procRoot+":"+tasks)
 	cmd.Dir = "/"

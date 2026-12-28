@@ -292,9 +292,10 @@ When a probe cannot run (`python3`, `timeout` or `bash` missing) or gives no ans
 nothing.
 
 **C11 in detail.** The value of a setting decides whenever the server can read it. In a user namespace (an unprivileged LXD
-container) the two files belong to the host's root, and a kernel that gives them mode 0600 answers `EACCES` even to
-the container's root. Only then (`EACCES`, and an owner that is not the container's root) the server tries the protections
-themselves, in a new directory under `<data>/tasks`, with the tool user's part done by a tool shell, for at most 45 seconds:
+or LXC container) the two files belong to the host's root. Where the kernel gives them mode 0644 (seen on 6.8), they are read
+as usual. Where it gives them mode 0600 (seen on 5.15), even the container's root gets `EACCES`. Only then (`EACCES`, and an
+owner that is not the container's root) the server tries the protections themselves, in a new directory under
+`<data>/tasks`, with the tool user's part done by a tool shell, for at most 45 seconds:
 
 | Protection | Must succeed first | Must then be refused |
 |---|---|---|
