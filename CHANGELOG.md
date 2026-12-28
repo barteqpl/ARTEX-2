@@ -4,6 +4,31 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+
+### Removed: Java, jadx and the build-only packages from the panel image (Refs #747, Refs #559)
+
+- bbot's `--install-all-deps` installs Java (for its `jadx` module) and a C toolchain with `-dev` packages (to compile
+  massdns, masscan and medusa), plus `python3-apt` for Ansible. The panel `Dockerfile` now removes them after the
+  install, as the tools base `slim` target already does: every library the tools load is kept (`check-tools.sh
+  scan-libs`, plus `libpcap0.8`, `libssl3`, and `file` with `libmagic1`), then `default-jre*`, `openjdk-17-jre*`,
+  `java-common`, `gcc`, `make`, `autoconf`, `automake`, `libtool`, `libssl-dev`, `libpcap0.8-dev`, `manpages-dev` and
+  `python3-apt` are purged with
+  their unused dependencies (153 packages in a local build, among them `linux-libc-dev`, `libc6-dev` and the
+  `libgd3`/`libavif15`/`libheif1`/`libaom3` chain). The list is in `/usr/share/artex/panel-removed-packages.txt`.
+  Playwright's `--with-deps` step installs 34 of them again for Xvfb (Mesa, LLVM, X libraries), so the image goes from
+  422 to 303 packages.
+  jadx is removed. bbot's core-dependency marker is copied to the tool home, so bbot does not look for the build tools
+  at start. The build fails if Java, gcc, make, `linux-libc-dev`, `libc6-dev`, `libaom3` or `python3-apt` are present
+  after the purge or come back with Playwright's system dependencies, if `file` is missing, or if masscan cannot load
+  `libpcap0.8`.
+- Removed in v0.9.0m with the build toolchain: binutils (`strings`, `objdump`, `readelf`, `nm`) and `lsb_release`;
+  Java and jadx. `file` stays.
+- Consequence: bbot's `jadx` module has no binary in the panel image (APK decompiling). Java, jadx and the toolchain are
+  in the `full` variant of the tools base image. `dnsutils` and `vim` stay (owner decisions on #747). The compiled
+  tools (masscan, massdns, medusa) stay and run. Debian's Python 3.11 goes with `python3-apt`; `python3` on PATH is the
+  image's Python 3.12.
+- Owner decisions of 2026-12-27 on #747, items 2 and 4. Tool profiles: `docs/SANDBOX.md`.
+
 ### Fixed: a database restored from a 0.9.0m dump no longer reports schema drift (Refs #393, #559)
 
 - The startup drift report compared the text of `pg_get_constraintdef`. The CHECK of migration `5024` deparses as
@@ -16,6 +41,20 @@ All notable changes to this project are documented in this file. The format is b
   `asm_run_coverage_attempts_check`), no migration changes.
 - New test `TestUpgradeDumpAndRestoreIntoAFreshDatabaseHasNoDrift`: migrate, `pg_dump`, restore with `psql` into a
   fresh database, start, require `drift: none`. The upgrade gate minimum is 263.
+
+### Removed: fingerprintx from the images (Refs #553, Refs #559)
+
+- bbot's `--install-all-deps` installed the `fingerprintx` binary (built with Go 1.19.5; Critical findings in the Go standard
+  library, among them CVE-2023-24538, CVE-2023-24540, CVE-2024-24790 and CVE-2025-68121). The root `Dockerfile` and
+  `docker/base/Dockerfile` now remove the binary and bbot's `fingerprintx` module from the bbot venv. Removing only the
+  binary was not enough: with `--no-deps` a scan still loaded the module without an error, and without `--no-deps` bbot
+  downloaded the binary again. Now `-m fingerprintx` and the `tech-detect` preset stop with `Could not find scan module`
+  before the scan starts (bbot exits 0), and the `service-enum` flag is gone. Both Dockerfiles check that with a dry run;
+  `docker/base/check-tools.sh` has rows that fail if the binary or module is present or the dry run does not stop.
+- The bbot-recon skill no longer lists `fingerprintx`, names `nmap -sV` for service detection, and says that bbot's
+  `legba` and `medusa` modules get almost no input without it (they act on `PROTOCOL` events); credential testing runs
+  the standalone `legba` against services `nmap -sV` confirmed. A maintained, security-verified replacement is tracked
+  separately.
 
 ### Fixed: bbot's legba module can run in the panel image (Closes #691)
 
@@ -282,6 +321,13 @@ All notable changes to this project are documented in this file. The format is b
 - Success now requires a finished exec with exit 0, read with a bounded inspect (the inspect used to run with no
   timeout while the task's lifecycle lock was held). Every other outcome force-removes the worker container, as the
   existing fail-closed fallback does. The workspace is kept.
+
+### Fixed: the first tool call after an `artex-runner` restart no longer fails with HTTP 409 (Refs #621)
+
+- `DockerBackend.Recover` adopts a task's worker container by label without looking at its state. After a host or
+  Docker restart that worker is stopped, and the next `ensureTask` recreated the proxy but never started the worker,
+  so Docker refused the exec (`container ... is not running`) until a second call. `ensureTask` now starts an adopted
+  worker, and removes and recreates it in the same call if it cannot be started.
 
 ### Changed: ASM candidates never produce `new_assets`; `assets.json` carries at most 20,000 candidates (Refs #386)
 
