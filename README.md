@@ -192,20 +192,131 @@ scripts/backup.sh --keep 7             # db only, keep 7
 
 Restore only **full** dumps, into a freshly created database: a partial or data-only restore, or an edit of the
 migration ledger table `schema_migrations`, is unsupported (see [docs/schema-upgrade.md](docs/schema-upgrade.md),
-"Restores"). Restore a dump into a running stack (with the variables of `.env` in your shell; the database has no
-network, so this goes through `docker compose exec`, and a database volume created with the current
-`docker-compose.yml` requires the password):
+"Restores"). Never restore into a running stack: follow "Restoring a backup" below, which stops the services, keeps
+a verified backup of the current state, recreates the database and the containers. Its restore command (with the
+variables of `.env` in your shell and `set -o pipefail`; the database has no network, so this goes through
+`docker compose exec`, and a database volume created with the current `docker-compose.yml` requires the password):
 
 ```bash
 gunzip -c backups/artex-db-<timestamp>.sql.gz | PGPASSWORD="$POSTGRES_PASSWORD" \
-  docker compose exec -T -e PGPASSWORD postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+  docker compose exec -T -e PGPASSWORD postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
 ```
 
 Daily cron example (03:20, operator crontab):
 
 ```
-20 3 * * * cd /path/to/ARTEX && scripts/backup.sh --with-data >> backups/backup.log 2>&1
+20 3 * * * cd /path/to/ARTEX && umask 077 && { docker compose stop artex artex-runner && scripts/backup.sh --with-data; docker compose start artex artex-runner; } >> backups/backup.log 2>&1
 ```
+
+**Stop the server before `--with-data`.** The data archive is a plain `tar` of `./data`. The running server writes to
+it: `data/traffic/_index/index.sqlite` is a SQLite database in WAL mode (with its `-wal` and `-shm` files), and task
+workspaces change while tasks run. An archive taken while the server records can hold a torn index. Stop the two
+services that write to `./data` first, as the cron line above does (put that line in root's crontab: `--with-data`
+must read the files the container wrote). The `postgres` service keeps running, because the dump needs it.
+
+Stopping `artex` interrupts the tasks that are running, every night for the cron line: schedule it for a window in
+which no task runs. Stopping `artex` and `artex-runner` does **not** stop the task containers the runner started
+(worker and egress proxy, label `artex.managed_by=artex-runner`): the runner only closes its API on `SIGTERM`, and
+at its next start it adopts the containers it finds by that label. A task container that still runs keeps writing
+to its workspace under `data/tasks/`. Check that none runs, and stop them if one does:
+
+```bash
+docker ps --filter label=artex.managed_by=artex-runner                       # must list nothing
+docker ps -q --filter label=artex.managed_by=artex-runner | xargs -r docker stop
+```
+
+Backups hold secrets (the dump has every user's data, `data/` the evidence and transcripts): keep them private.
+`umask 077` makes the files mode 0600; run the backup in a root shell with that umask (`sudo` does not always keep
+the caller's umask). The files and `backups/` then belong to root:
+
+```bash
+docker compose stop artex artex-runner
+docker ps --filter label=artex.managed_by=artex-runner                       # must list nothing
+sudo sh -c 'umask 077; scripts/backup.sh --with-data'   # root: container-written files in data/ are not readable otherwise
+docker compose start artex artex-runner
+```
+
+A database-only backup (`scripts/backup.sh` without `--with-data`) needs no stop: `pg_dump` reads one consistent
+snapshot. Use `umask 077` for it too.
+
+**Not in the backup.** `scripts/backup.sh` writes the database dump and, with `--with-data`, `./data`. It does not
+save:
+
+- `./skills`, the live skills directory (mounted at `/app/skills`). Skills you added or edited exist only there. Archive
+  it next to the other files as root, for example
+  `sudo sh -c 'umask 077; tar --numeric-owner -czf backups/artex-skills-<timestamp>.tar.gz skills'`.
+- `.env`, which holds the database password, the runner token and the other settings. Keep a copy where you keep
+  secrets.
+- `jwt.key`, the JWT signing key, by design: the server keeps it next to its executable (`/app/jwt.key`, in the
+  container's writable layer), not in `./data`.
+
+### Restoring a backup
+
+Restore the dump and the data archive **from the same `scripts/backup.sh` run** (the same `<timestamp>`). Run every
+command below in one root shell at the installation root (`sudo -s`, then `cd` there and `umask 077`): the backups
+belong to root, and the archive holds files that the container users own, root and the tool user (uid 30002), with
+modes such as 0600 and 0700, which only root can restore unchanged.
+
+1. Stop the services that use the data, and every task container. `postgres` keeps running:
+   ```bash
+   docker compose stop artex artex-runner
+   docker ps -q --filter label=artex.managed_by=artex-runner | xargs -r docker stop
+   docker ps --filter label=artex.managed_by=artex-runner                     # must list nothing
+   ```
+2. **Back up the current state first**, into a new directory, and check that the new backup and the files to
+   restore are readable. The next step drops the database; without this backup, everything recorded since the
+   backup you restore is lost:
+   ```bash
+   NOW=$(date -u +%Y%m%dT%H%M%SZ)
+   scripts/backup.sh --with-data --output-dir "backups/before-restore-$NOW" \
+     && gzip -t "backups/before-restore-$NOW"/artex-db-*.sql.gz \
+     && gzip -t "backups/before-restore-$NOW"/artex-data-*.tar.gz \
+     && echo backup ok
+   gzip -t backups/artex-db-<timestamp>.sql.gz && gzip -t backups/artex-data-<timestamp>.tar.gz && echo restore source ok
+   ```
+   Go on only after both `ok` lines.
+3. Restore the database into a freshly created database with the same name. Each command runs only if the one
+   before it succeeded; `set -o pipefail` and `ON_ERROR_STOP=1` make a broken archive or a failing statement stop
+   the restore with an error instead of leaving a half-restored database:
+   ```bash
+   set -a; . ./.env; set +a
+   set -o pipefail
+   PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres dropdb -U "$POSTGRES_USER" "$POSTGRES_DB" \
+     && PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres createdb -U "$POSTGRES_USER" "$POSTGRES_DB" \
+     && gunzip -c backups/artex-db-<timestamp>.sql.gz | PGPASSWORD="$POSTGRES_PASSWORD" \
+          docker compose exec -T -e PGPASSWORD postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+     && echo restore ok
+   ```
+   Without `restore ok`, fix the cause and repeat this step. Go on with step 4 only after `restore ok`. With the
+   Signal override, a dump holds grants for the role `artex_signal`; if the restore stops at
+   `role "artex_signal" does not exist`, create the role first (example-deployment/README.md, "Backup of the
+   account").
+4. Restore `./data` into an empty directory. Move the current one aside, then extract the archive at the installation
+   root. The archive holds the paths `data/...`. `-p` and `--numeric-owner` keep every mode and the numeric owners:
+   ```bash
+   mv data data.before-restore-$(date -u +%Y%m%dT%H%M%SZ)
+   tar --numeric-owner -xzpf backups/artex-data-<timestamp>.tar.gz
+   ```
+   Do not extract into the existing `data/`. Files created after the backup would stay, next to the restored index
+   and workspaces.
+5. If you archived `./skills`, restore it the same way:
+   `mv skills skills.before-restore-<timestamp>`, then
+   `tar --numeric-owner -xzpf backups/artex-skills-<timestamp>.tar.gz`.
+6. **Recreate** the containers (not `start`), and check the log:
+   ```bash
+   docker compose up -d --force-recreate artex artex-runner
+   docker compose logs artex | grep -E '\[schema\] drift|\[migrate\]'
+   ```
+   A container that is only started again keeps its `/app/jwt.key`. With the old key, the restored database
+   undoes every session revocation made after the dump (a password change or reset, a forced administrator
+   password, a disabled or deleted account): tokens issued before the dump that are still within their 7-day
+   lifetime become valid again. The recreated container generates a new key, so every session ends and every user
+   logs in again; nothing else depends on the key. The recreated container also starts a fresh log, so the
+   `grep` shows only this start. Expect `[schema] drift: none`. If the console asks for first-run setup, the
+   server is connected to another database name than the one you restored into (docs/schema-upgrade.md,
+   "Restores").
+7. When everything checks out, remove `data.before-restore-*` (and keep `backups/before-restore-<time>` as long
+   as you might need to go back).
 
 ## Updating and upgrading
 
@@ -290,9 +401,34 @@ Optional: `ARTEX_LLM_PROVIDER` (anthropic | openai | openai-responses | ollama) 
 
 **Concurrency**: the number of work agents per task is configured in "System Settings" (default 3).
 
-**Common flags**: `./start.sh -addr :8787 -proxy :8788` (`-addr` frontend+API, `-proxy` traffic recording proxy, `-egress` the local forwarder agent tools use to reach the global egress proxy, default `127.0.0.1:8789`, loopback only; empty disables it, and tools then have no route through a global egress proxy). The startup script passes arguments through to `artex` verbatim.
+**Common flags**: `./start.sh -addr :8787 -proxy 127.0.0.1:8788` (`-addr` frontend+API, `-proxy` traffic recording proxy, loopback only, see [Traffic recording proxy](#traffic-recording-proxy), `-egress` the local forwarder agent tools use to reach the global egress proxy, default `127.0.0.1:8789`, loopback only; empty disables it, and tools then have no route through a global egress proxy). The startup script passes arguments through to `artex` verbatim.
 
 **Tool isolation**: `ARTEX_TOOL_ISOLATION=off` (environment only) makes agent tools run as the server's user, with warnings. See [docs/tool-isolation.md](docs/tool-isolation.md).
+
+### Traffic recording proxy
+
+The recording proxy (`-proxy`) is a MITM forward proxy with **no authentication**: whoever can connect to it gets the
+egress path of the ARTEX process (including the credential-free egress forwarder and, with traffic capture on, the
+global egress proxy as its upstream) and writes into the traffic store. It therefore listens on loopback only:
+
+- The binary's default and the Docker image (`CMD ... -proxy 127.0.0.1:8788`) bind it to `127.0.0.1:8788`, which in
+  the image is the **container's own loopback**. Its users are all in the same process or container: the agents'
+  WebFetch and http tool, tool processes (`HTTP_PROXY`), the browser MCP server and asset enrichment. They keep working
+  unchanged.
+- No Compose file publishes port 8788 any more (`docker-compose.yml`, `example-deployment/`, including the `lan`
+  override). Other containers on the Compose networks and processes on the Docker host cannot reach it.
+- **Manual capture from your own browser or tool:** use the [traffic capture browser extension](#traffic-capture-browser-extension),
+  which sends to the authenticated `POST /api/traffic/ingest`. For a one-off request through the proxy, run it inside
+  the container, for example `docker compose exec artex curl -x http://127.0.0.1:8788 --cacert /app/data/public/traffic-ca-cert.pem https://target.example/`.
+  An SSH tunnel to the Docker host does not reach the container's loopback.
+- **There is no supported way to expose the proxy outside the container.** A non-loopback `-proxy` (such as the old
+  `-proxy :8788`), a `ports:` entry for 8788, or host networking makes it an open proxy for everyone who can reach that
+  address. External operator access will need proxy authentication (#656), and will be an explicit opt-in.
+
+Upgrading from an earlier release: if you set `HTTP_PROXY=http://127.0.0.1:8788` on the Docker host, that no longer
+works (the connection is refused). A local Compose file or override that still publishes `127.0.0.1:8788:8788` keeps
+starting, but the mapping leads nowhere; remove it. A custom `command:` that passes `-proxy :8788` brings the old
+exposure back; change it to `-proxy 127.0.0.1:8788`.
 
 ### Reverse proxy deployment (HTTPS / only exposing 443)
 
