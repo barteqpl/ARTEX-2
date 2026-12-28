@@ -180,6 +180,39 @@ All notable changes to this project are documented in this file. The format is b
   "Traffic recording proxy". A local override that still publishes `127.0.0.1:8788:8788` starts but leads nowhere;
   remove it. A custom `command:` with `-proxy :8788` restores the old exposure; change it to `-proxy 127.0.0.1:8788`.
 
+### Security: the recording-proxy checks recognise IPv4-mapped loopback (Closes #668)
+
+- A detection run refuses an LLM profile, and the detection validator refuses an egress proxy, when the proxy is
+  the traffic recording proxy. Both checks compared a fixed list of host spellings (`127.0.0.1`, `localhost`, `::1`,
+  `0.0.0.0`, `::`), so `http://[::ffff:127.0.0.1]:8788`, `[::ffff:7f00:1]`, `[::ffff:0.0.0.0]`, `127.0.0.2` or
+  `0:0:0:0:0:0:0:1` reached the recording proxy's listener and were accepted.
+- Both checks now use one helper (`localaddr`): every loopback address of IPv4, IPv6 and their IPv4-mapped forms,
+  the unspecified addresses, `localhost` in any case with or without a trailing dot, and the empty host are one
+  local host; an IPv6 zone is ignored. Non-local hosts are compared in canonical form (`::ffff:10.0.0.5` is
+  `10.0.0.5`), and a port as the number dialled (`08788` is `8788`). The server check also reads the profile proxy as
+  `net/url` does, as the LLM client does, and refuses when either reading matches.
+- The legacy `inet_aton` spellings (`127.1`, `0x7f000001`, `2130706433`) are host names, not addresses, as they are
+  to Go's dialer (the shipped build is `CGO_ENABLED=0`): they are not treated as loopback. The checks only ever
+  refuse more than before; nothing that was refused is accepted.
+
+### Changed: a killed instance no longer holds the schema lock until its migration statement ends (Refs #393)
+
+- At startup, the dedicated migration connection (the session that holds the schema advisory lock) now sets
+  `client_connection_check_interval = 200ms` for its own session, before it takes the lock. If the ARTEX process
+  dies in the middle of a migration statement (SIGKILL, OOM kill, crash), PostgreSQL notices the closed connection
+  within about 200 ms, aborts the statement and rolls the migration back. The schema lock is then free, so a restart
+  no longer waits silently for a lock wait or a long data statement to end.
+- Scope:
+  - Only that session. The value is reset before the connection goes back to the pool, or the connection is
+    discarded if the reset fails.
+  - No server, database or role setting is changed.
+  - Migration atomicity is unchanged.
+- A smaller non-zero value already set by the server, database, role or connection string is kept, and logged.
+- The setting is best effort and never fails a start. A server without the parameter (PostgreSQL before 14) or one
+  that rejects it (a platform without `POLLRDHUP`) is logged as `[migrate] client_connection_check_interval: ...`.
+  The start then goes on as before.
+- The check detects a closed connection. It does not detect a silent network partition, which needs TCP keepalive.
+
 ### Security: a host delete on Windows no longer selects a store directory through a path alias (Refs #558)
 
 - Host deletes map each host to a legacy directory under `<data>/traffic` and move it away:
@@ -359,6 +392,13 @@ All notable changes to this project are documented in this file. The format is b
   Docker restart that worker is stopped, and the next `ensureTask` recreated the proxy but never started the worker,
   so Docker refused the exec (`container ... is not running`) until a second call. `ensureTask` now starts an adopted
   worker, and removes and recreates it in the same call if it cannot be started.
+
+### Fixed: the skill snapshot root and the sandbox tests no longer depend on the umask (Refs #625)
+
+- `sandbox.ConfigureSkillSnapshot` now gives a snapshot root it creates the documented mode (0755 in the image, 0700
+  below the data directory) whatever the process umask is. An existing root keeps the mode the operator gave it.
+- Three `./sandbox` tests set their fixtures' modes explicitly. Under a umask such as 027 they used to fail falsely,
+  because they could not tell "unchanged" from "changed". `go test ./sandbox/` now passes with umask 022, 027 and 077.
 
 ### Changed: ASM candidates never produce `new_assets`; `assets.json` carries at most 20,000 candidates (Refs #386)
 
