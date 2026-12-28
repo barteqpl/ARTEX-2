@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"slices"
@@ -157,22 +158,40 @@ func TestASMEgressUpstreamDialClasses(t *testing.T) {
 	}
 }
 
+// The prompt's placeholder names the address that targets see.
+func TestASMPromptNamesTheEgressThatTargetsSee(t *testing.T) {
+	sched := &db.ASMSchedule{Name: "s", Prompt: "Scans come from [scanner egress IPs]."}
+	direct := (&Server{}).asmPromptBody(sched, asm.Limits{}, time.Now())
+	if !strings.Contains(direct, "from the egress address of this ARTEX server (") {
+		t.Errorf("direct: %s", direct)
+	}
+	s := &Server{}
+	WithEgressUpstream((&net.Dialer{}).DialContext)(s)
+	if up := s.asmPromptBody(sched, asm.Limits{}, time.Now()); !strings.Contains(up, "for public targets the egress address of the upstream SOCKS5 proxy") {
+		t.Errorf("upstream: %s", up)
+	}
+}
+
 // asmUpstreamLimits scans the top ports 80, 443 and 22 and the custom port 2222, one at a time.
 const asmUpstreamLimits = `{"user_agent":"` + asmActiveUA + `","top_ports":3,"max_conns_per_host":1,"rps_per_host":10,"rps_global":20}`
 
 // Without a clear answer of the upstream a scan is partial, and what the asset knows stays, also after a repeated scan.
 func TestASMPortScanKeepsKnownPortsWithoutAClearUpstreamAnswer(t *testing.T) {
 	const host = "www.asm-t.example"
-	for name, c := range map[string]struct {
+	type fault struct {
 		answer, login string
 		stops         bool // the first probe ends the scan: the next one would fail the same way
-	}{
+	}
+	cases := map[string]fault{
 		"no answer":        {login: "scan:s3cret"},
 		"cut answer":       {answer: asmSOCKSRefused[:4], login: "scan:s3cret"},
 		"malformed answer": {answer: "HTTP/1.1 502 Bad Gateway\r\n\r\n", login: "scan:s3cret"},
-		"host unreachable": {answer: "\x05\x04" + asmSOCKSOpen[2:], login: "scan:s3cret"},
 		"wrong password":   {answer: asmSOCKSRefused, login: "scan:s3cre7", stops: true},
-	} {
+	}
+	for _, code := range []byte{1, 2, 3, 4, 6, 7, 8} {
+		cases[fmt.Sprintf("code %d", code)] = fault{answer: "\x05" + string(rune(code)) + asmSOCKSOpen[2:], login: "scan:s3cret"}
+	}
+	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			a := newASMActive(t, asmUpstreamLimits)
 			a.record(host)
@@ -181,14 +200,14 @@ func TestASMPortScanKeepsKnownPortsWithoutAClearUpstreamAnswer(t *testing.T) {
 			if !slices.Equal(known, []int{22, 80, 443}) {
 				t.Fatalf("known ports: %v", known)
 			}
-			t.Setenv("ARTEX_ASM_FILTERED_PROBE", "0") // a full scan drops every known port that did not answer
 			up := startASMUpstream(t, &asmUpstream{answer: map[int]string{0: c.answer}})
 			a.s.asmRT().dial = up.dialer(t, c.login)
 			a.s.asmRT().connectTimeout = 10 * time.Second
 			if c.answer == "" { // the client has to give up
 				a.s.asmRT().connectTimeout = 500 * time.Millisecond
 			}
-			for range 2 {
+			for _, probe := range []string{"0", ""} { // with 3 top ports both are full scans, which drop every known port that did not answer
+				t.Setenv("ARTEX_ASM_FILTERED_PROBE", probe)
 				out := a.mustOK(a.ctx, "asm_port_scan", `{"host":"`+host+`"}`)
 				if out["stopped_early"] != asmStopProxy || out["complete"] != false || out["scanned"] != float64(0) || out["filtered"] != nil {
 					t.Fatalf("scan: %v", out)
@@ -212,9 +231,11 @@ func TestASMPortScanKeepsKnownPortsWithoutAClearUpstreamAnswer(t *testing.T) {
 	}
 }
 
-// A port the upstream is silent about does not hide the clear answers about the others.
+// A port the upstream is silent about does not hide the clear answers about the others, also when the silence starts after
+// the first K ports have answered.
 func TestASMPortScanMixesUpstreamAnswers(t *testing.T) {
 	const host = "www.asm-t.example"
+	t.Setenv("ARTEX_ASM_FILTERED_PROBE", "2") // 80 and 443 answer, then 22 is silent
 	a := newASMActive(t, asmUpstreamLimits)
 	a.record(host)
 	a.mustOK(a.ctx, "asm_port_scan", `{"host":"`+host+`"}`)
@@ -273,7 +294,7 @@ func TestASMPortScanStopDuringASilentUpstream(t *testing.T) {
 }
 
 // Runs whose upstream gives no clear answer close no port, count no miss and resolve nothing, however often they repeat;
-// the ports are carried over as unverified.
+// the ports are carried over as unverified. A run through a working upstream then finds what the first run found.
 func TestASMRunsWithASilentUpstreamCloseNothing(t *testing.T) {
 	const host = "www.asm-t.example"
 	a := newASMActive(t, asmUpstreamLimits)
@@ -323,5 +344,20 @@ func TestASMRunsWithASilentUpstreamCloseNothing(t *testing.T) {
 				t.Errorf("run %d: port %d reason %s outcome %s", i, u.Port, u.Reason, u.Outcome)
 			}
 		}
+	}
+
+	healthy := startASMUpstream(t, &asmUpstream{answer: map[int]string{0: asmSOCKSRefused, 22: asmSOCKSOpen, 80: asmSOCKSOpen, 443: asmSOCKSOpen}})
+	a.s.asmRT().dial = healthy.dialer(t, "scan:s3cret")
+	a.s.asmRT().connectTimeout = 10 * time.Second
+	ctx, run := a.asmFixture.run()
+	cov.mark(run)
+	a.mustOK(ctx, "asm_record_asset", `{"host":"`+host+`"}`)
+	pass(ctx, run, nil)
+	ch, _ := a.changesOf(run)
+	if n := len(ch.ClosedPorts) + len(ch.OpenedPorts) + len(unverifiedOf(ch, asm.FactPort, host)); n != 0 {
+		t.Fatalf("working upstream: %+v", ch)
+	}
+	if got := a.openPorts(host); !slices.Equal(got, []int{22, 80, 443}) {
+		t.Fatalf("working upstream: ports %v", got)
 	}
 }

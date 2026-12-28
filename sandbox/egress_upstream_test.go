@@ -223,6 +223,32 @@ func TestEgressUpstreamErrors(t *testing.T) {
 			c.Close()
 		}
 	}()
+	// It takes the connection, or answers the first parts of the exchange, and then says nothing.
+	for name, parts := range map[string][]string{"silent at once": nil, "silent after the method": {"\x05\x02"}} {
+		silent, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer silent.Close()
+		go func() {
+			for {
+				c, err := silent.Accept()
+				if err != nil {
+					return
+				}
+				go func() {
+					defer c.Close()
+					for _, p := range parts {
+						io.WriteString(c, p)
+					}
+					io.Copy(io.Discard, c)
+				}()
+			}
+		}()
+		t.Run(name, func(t *testing.T) {
+			check(t, upstreamDialer(t, "socks5://asm:s3cret@"+silent.Addr().String()), wait, false, false)
+		})
+	}
 	for name, raw := range map[string]string{
 		"wrong password": "socks5://asm:s3cre7@" + up, "no login": "socks5://" + up,
 		"not a SOCKS5 proxy": "socks5://" + notSOCKS.Addr().String(), "nothing listens": "socks5://127.0.0.1:1",

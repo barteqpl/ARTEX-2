@@ -181,7 +181,8 @@ layer and not phase 9 of ADR 0018.
 | DNS lookups, ASM provider lookups (CT, RDAP, BGP), LLM calls, notifications | not used |
 
 There is one fixed proxy: no rotation, no second attempt around a block, and no fallback to a direct connection. Targets
-see the address of the proxy, so it belongs in the authorization of the test.
+see the address of the proxy, so it belongs in the authorization of the test. The placeholder `[scanner egress IPs]` of an ASM
+schedule's prompt says so too; the run itself does not record which route it used.
 
 **Results.** Only a complete SOCKS5 answer is evidence about a target: code 0 (connected) and code 5 (refused). A timeout,
 a cut or malformed answer and every other code are unknown. An ASM port scan with such a port is partial
@@ -225,6 +226,11 @@ from before the restart keeps the old route until then. To change the route with
 2. Change `.env` and run `docker compose up -d artex artex-runner`.
 3. Check the line `via upstream socks5 host:port` in the logs of both services (no such line means direct), then resume the
    tasks.
+
+A version of ARTEX without this option ignores the variable and connects directly. Before a downgrade, pause the schedules
+and tasks that rely on the proxy: targets would see the address of this server.
+
+`example-deployment/` has no runner. There the variable covers the ASM probes only.
 
 ## Known limits
 
