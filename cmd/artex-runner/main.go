@@ -47,6 +47,7 @@ func main() {
 		HostAuditRoot:     hostAuditRoot,
 		TaskNetPrefix:     envOr(sandbox.EnvTaskNetPrefix, sandbox.DefaultTaskNetPrefix),
 		EgressNet:         envOr(sandbox.EnvEgressNet, sandbox.DefaultEgressNet),
+		EgressUpstream:    strings.TrimSpace(os.Getenv(sandbox.EnvEgressUpstream)),
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

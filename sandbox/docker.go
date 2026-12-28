@@ -32,6 +32,9 @@ type DockerConfig struct {
 	HostAuditRoot     string // host path used in Docker bind mounts for AuditRoot
 	TaskNetPrefix     string // default artex-task-
 	EgressNet         string // default egress-net
+	// EgressUpstream is passed to every per-task egress proxy as ARTEX_EGRESS_UPSTREAM; it never
+	// reaches a worker.
+	EgressUpstream string
 }
 
 type taskContainers struct {
@@ -514,6 +517,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 				fmt.Sprintf("ARTEX_PROXY_PORT=%d", DefaultProxyPort),
 				fmt.Sprintf("ARTEX_SOCKS_PORT=%d", DefaultSocksPort),
 				"ARTEX_EGRESS_LOG_PATH=/audit/egress.jsonl",
+				EnvEgressUpstream + "=" + b.cfg.EgressUpstream,
 			},
 			"Labels": map[string]string{
 				LabelTask:      taskID,

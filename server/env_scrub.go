@@ -6,6 +6,7 @@ import (
 
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/detectvalidate"
+	"github.com/mkilijanek/artex/sandbox"
 )
 
 // secretEnv lists the credentials read from the environment only at startup, by cmd/artex's main:
@@ -13,10 +14,11 @@ import (
 // credentials), all read once by agent.FromEnv and db.DSN; and the password of the Signal service's
 // database role, which main hands to role provisioning; and the detection validation workspace's credentials
 // (ARTEX_DETECT_*, read once by detectvalidate.ConfigFromEnv), which would let any worker shell query the
-// detection workspace and learn to evade ARTEX's own rules. ARTEX_LLM_BASE_URL is deliberately not
+// detection workspace and learn to evade ARTEX's own rules; and the egress upstream URL (it may carry
+// a password). ARTEX_LLM_BASE_URL is deliberately not
 // here: the SDK's provider constructor reads it again, and it is not on the tool allow-list, so
 // tools never see it.
-var secretEnv = []string{"ARTEX_PG_DSN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ARTEX_LLM_PROXY", "ARTEX_SIGNAL_DB_PASSWORD"}
+var secretEnv = []string{"ARTEX_PG_DSN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ARTEX_LLM_PROXY", "ARTEX_SIGNAL_DB_PASSWORD", sandbox.EnvEgressUpstream}
 
 func init() { secretEnv = append(secretEnv, detectvalidate.CredentialEnvNames()...) }
 

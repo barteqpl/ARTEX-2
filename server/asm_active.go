@@ -112,6 +112,9 @@ func asmPortsToScan(sc *asm.Scope, topN int) []int {
 // asmStopFiltered is stopped_early of a port scan that skipped the rest of the top ports of a filtered host (#330).
 const asmStopFiltered = "FILTERED"
 
+// asmStopProxy is stopped_early of a port scan that ended because the egress proxy did not carry a probe (errASMProxy).
+const asmStopProxy = "EGRESS_PROXY"
+
 // asmFilteredProbeDefault is K of the early filtered-host stop (OD2): the first 16 of asmTopPorts cover web, remote
 // admin, mail, DNS, SMB and RPC. ARTEX_ASM_FILTERED_PROBE overrides it: 0 turns the stop off, values above
 // asmFilteredProbeMax are clamped, anything else that is not a whole number >= 0 keeps the default.
@@ -151,7 +154,7 @@ func asmClassifyDial(err, scanErr error) asmDialClass {
 	switch {
 	case err == nil:
 		return asmDialOpen
-	case scanErr != nil:
+	case scanErr != nil, errors.Is(err, errASMProxy):
 		return asmDialCut
 	case errors.Is(err, syscall.ECONNREFUSED):
 		return asmDialRefused
@@ -568,6 +571,9 @@ func (s *Server) asmPortScanCall(ctx context.Context, host string) func(ses *asm
 						if c == asmDialOpen {
 							open = append(open, p)
 						}
+						if errors.Is(derr, errASMProxy) && stopWhy == "" {
+							stopWhy = asmStopProxy // the next probe would fail the same way
+						}
 						mu.Unlock()
 					}
 				}()
@@ -679,6 +685,8 @@ func (s *Server) asmPortScanCall(ctx context.Context, host string) func(ses *asm
 			}
 		case stopWhy == asmStopFiltered:
 			ses.cov.set(asm.CoveragePartial, asmStopFiltered)
+		case stopWhy == asmStopProxy:
+			ses.cov.set(asm.CoveragePartial, asmStopProxy)
 		case stopWhy == asm.ReasonRateWaitTimeout:
 			ses.cov.set(asm.CoverageBudgetExhausted, stopWhy)
 		case stopWhy == asm.ReasonWindowClosed:

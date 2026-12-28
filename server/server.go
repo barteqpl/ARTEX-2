@@ -61,6 +61,7 @@ type Server struct {
 	// asmRuntime is the injected network side of the ASM agent's tools (asm_agent.go); built on first use, replaced by tests.
 	asmMu      sync.Mutex
 	asmRuntime *asmRuntime
+	asmDial    asmDial // WithEgressUpstream; nil = direct
 	// ARTEX's own addresses for the WebFetch egress policy (cmd/artex -addr / -proxy).
 	listenAddr, recordingProxyAddr string
 	tpMu                           sync.Mutex         // guards the captured database endpoint below
