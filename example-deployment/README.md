@@ -81,7 +81,8 @@ later command (`pull`, `logs`, `exec`, `down`).
   a tag can. `ARTEX_VERSION` is still required and should match.
 - **data-bind**: `ARTEX_DATA_DIR` (default `./data`). The image runs the server as root and
   creates and owns its subdirectories itself, so no `chown` on the host is needed; keep the
-  directory private (it holds `jwt.key`). It does not copy existing data: stop the stack and copy
+  directory private (it holds workspaces, evidence and transcripts; the JWT signing key is not in
+  it, see [Backups](#backups)). It does not copy existing data: stop the stack and copy
   the volume content first if you switch.
 - **skills**: `ARTEX_SKILLS_DIR` (default `./skills`). The mount hides the image's own copy, but
   the image's shipped set (`/app/skills.dist`) is synced into it at start: new and unmodified built-in skills
@@ -700,7 +701,7 @@ docker compose up -d --force-recreate $SERVICES
 echo "restore complete; the state before it is in artex-*-before-restore-$NOW.*"
 ```
 
-Data directory (`jwt.key`, workspaces, evidence, transcripts): with the default named volume,
+Data directory (workspaces, evidence, transcripts): with the default named volume,
 archive it through a throwaway container (the volume is named `<project>_artexdata`; the project
 is the directory name, `example-deployment`, unless you set `-p`/`COMPOSE_PROJECT_NAME`):
 
@@ -716,6 +717,11 @@ first and archive it as root. Keep backups private: they contain
 secrets. Repository-level details: [../README.md](../README.md#backups). With the Signal override, read
 [Backup of the account](#backup-of-the-account): the volume `artex-signal-data` is a live credential, and a database
 dump needs care when it is restored into a fresh volume.
+
+**The JWT signing key is in neither backup** (`/app/jwt.key`, in the container's writable layer). It survives
+`docker compose restart` and stop/start; a recreated container generates a new one, and a `jwt.key` copied into the
+data volume is not used (the server renames it `jwt.key.ignored-<unix>` at start). What a restore does to sessions
+is in the restore steps above.
 
 ## Stop and remove
 
